@@ -25,7 +25,7 @@ public class TestClientLauncher {
 				Map<String, Object> service = (Map<String, Object>) map.get("service");
 				String endpoint = service.getOrDefault("endpoint", "").toString();
 				if (!endpoint.isEmpty()) {
-					String host = Objects.requireNonNull(AddressUtils.getDefaultRouteAddress(Inet4Address.class)).getHostAddress();
+					String host = Objects.requireNonNull(AddressUtils.getDefaultNetworkAddress(Inet4Address.class)).getHostAddress();
 					URI uri = URI.create(endpoint);
 					URI fixed = new URI(uri.getScheme(), uri.getUserInfo(), host, uri.getPort(), uri.getPath(), uri.getQuery(), uri.getFragment());
 					service.put("endpoint", fixed.toString());
