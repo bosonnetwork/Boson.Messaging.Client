@@ -35,8 +35,10 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
 import org.junit.jupiter.api.Test;
 
 import io.bosonnetwork.Id;
@@ -57,6 +59,28 @@ public class PhotonChannelMembersTests {
 	private List<ChannelMember> membersWithJoiner() {
 		return List.of(new ChannelMember(ownerId, Channel.Role.OWNER, System.currentTimeMillis()),
 				new ChannelMember(Id.random(), Channel.Role.MEMBER, System.currentTimeMillis()));
+	}
+
+	@Test
+	void inFlightAndCachedLoadsKeepTheClientContext() throws Exception {
+		Vertx vertx = Vertx.vertx();
+		try {
+			Context owner = vertx.getOrCreateContext();
+			Promise<List<ChannelMember>> pending = Promise.promise();
+			PhotonChannel channel = newChannel();
+			channel.setMembersLoader(owner, id -> pending.future());
+			Runnable check = () -> {
+				assertEquals(owner, Vertx.currentContext());
+				assertTrue(Context.isOnEventLoopThread());
+			};
+			var first = channel.loadMembers().thenRun(check);
+			var shared = channel.loadMembers().thenRun(check);
+			pending.complete(members());
+			CompletableFuture.allOf(first, shared).get(5, TimeUnit.SECONDS);
+			channel.loadMembers().thenRun(check).get(5, TimeUnit.SECONDS);
+		} finally {
+			vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+		}
 	}
 
 	// Apps call loadMembers() from their own threads, while loads complete (and invalidations arrive) on

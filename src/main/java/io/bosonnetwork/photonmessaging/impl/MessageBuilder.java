@@ -138,6 +138,6 @@ public class MessageBuilder implements Message.Builder {
 
 	@Override
 	public ContextualFuture<Message> send() {
-		return ContextualFuture.of(client.sendMessage(build()));
+		return ContextualFuture.ofCaller(client.sendMessage(build()));
 	}
 }

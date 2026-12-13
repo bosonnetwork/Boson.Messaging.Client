@@ -37,6 +37,7 @@ import java.util.function.Function;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import org.jspecify.annotations.Nullable;
@@ -79,7 +80,7 @@ public class PhotonChannel extends PhotonContact implements Channel {
 	 * Uses Copy-On-Write logic: a new map is created on member additions or removals.
 	 */
 	private volatile @Nullable Map<Id, ChannelMember> _members;
-	private @Nullable Function<Id, Future<List<ChannelMember>>> membersLoader;
+	private volatile @Nullable MembersLoader membersLoader;
 	// In-flight load, used to dedupe concurrent loadMembers() calls so they share one DB load
 	// instead of each triggering a separate query. Guarded by this channel's lock: apps call
 	// loadMembers() from their own threads, while loads complete and invalidations arrive on the
@@ -171,20 +172,39 @@ public class PhotonChannel extends PhotonContact implements Channel {
 		return new ChannelEditor(this);
 	}
 
+	// Publish the loader with its owning context so cached and in-flight loads have the same affinity.
+	private static final class MembersLoader {
+		final @Nullable Context context;
+		final Function<Id, Future<List<ChannelMember>>> load;
+
+		MembersLoader(@Nullable Context context, Function<Id, Future<List<ChannelMember>>> load) {
+			this.context = context;
+			this.load = load;
+		}
+	}
+
 	protected void setMembersLoader(Function<Id, Future<List<ChannelMember>>> membersLoader) {
-		this.membersLoader = membersLoader;
+		setMembersLoader(null, membersLoader);
+	}
+
+	void setMembersLoader(@Nullable Context context, Function<Id, Future<List<ChannelMember>>> membersLoader) {
+		this.membersLoader = new MembersLoader(context, membersLoader);
 	}
 
 	@Override
 	public CompletableFuture<Void> loadMembers() {
-		return ContextualFuture.of(tryLoadMembers());
+		MembersLoader loader = membersLoader;
+		return ContextualFuture.ofCaller(loader == null ? null : loader.context, tryLoadMembers(loader));
 	}
 
 	protected Future<Void> tryLoadMembers() {
+		return tryLoadMembers(membersLoader);
+	}
+
+	private Future<Void> tryLoadMembers(@Nullable MembersLoader loader) {
 		if (_members != null)
 			return Future.succeededFuture();
 
-		Function<Id, Future<List<ChannelMember>>> loader = membersLoader;
 		if (loader == null)
 			return Future.failedFuture(new IllegalStateException("Members loader not set"));
 
@@ -213,7 +233,7 @@ public class PhotonChannel extends PhotonContact implements Channel {
 		}
 
 		// The loader runs outside the lock: it may complete inline, and the handler takes the lock.
-		loader.apply(getId()).onComplete(ar -> {
+		loader.load.apply(getId()).onComplete(ar -> {
 			boolean invalidated = false;
 			RuntimeException rejected = null;
 			synchronized (this) {

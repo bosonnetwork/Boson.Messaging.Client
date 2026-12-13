@@ -439,7 +439,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	public ContextualFuture<Optional<Conversation>> getConversation(Id conversationId) {
 		Objects.requireNonNull(conversationId, "conversationId");
 		runningCheck();
-		return ContextualFuture.ofCaller(conversationCache.get(conversationId).map(Optional::ofNullable));
+		return ContextualFuture.ofCaller(vertxContext, conversationCache.get(conversationId).map(Optional::ofNullable));
 	}
 
 	@Override
@@ -474,7 +474,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Future<Boolean> future = repository.removeConversations(conversationIds).onSuccess(removed ->
 				conversationIds.forEach(id -> conversationCache.synchronous().invalidate(id))
 		);
-		return ContextualFuture.ofCaller(future);
+		return ContextualFuture.ofCaller(vertxContext, future);
 	}
 
 	@Override
@@ -483,7 +483,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (limit <= 0 || offset < 0)
 			throw new IllegalArgumentException("limit and offset must be positive");
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.getMessagesBefore(conversationId, until, limit, offset).map(List::copyOf));
+		return ContextualFuture.ofCaller(vertxContext, repository.getMessagesBefore(conversationId, until, limit, offset).map(List::copyOf));
 	}
 
 	@Override
@@ -492,7 +492,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (begin > end)
 			throw new IllegalArgumentException("begin must be less than or equal to end");
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.getMessagesInRange(conversationId, begin, end).map(List::copyOf));
+		return ContextualFuture.ofCaller(vertxContext, repository.getMessagesInRange(conversationId, begin, end).map(List::copyOf));
 	}
 
 	@Override
@@ -501,14 +501,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (messageIds.isEmpty())
 			return ContextualFuture.succeededFuture(true);
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.removeMessages(messageIds));
+		return ContextualFuture.ofCaller(vertxContext, repository.removeMessages(messageIds));
 	}
 
 	@Override
 	public ContextualFuture<Boolean> removeMessages(Id conversationId) {
 		Objects.requireNonNull(conversationId, "conversationId");
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.removeMessagesByConversation(conversationId));
+		return ContextualFuture.ofCaller(vertxContext, repository.removeMessagesByConversation(conversationId));
 	}
 
 	@Override
@@ -516,9 +516,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		runningCheck();
 
 		RpcCall<List<SessionInfo>> call = RpcCall.listSessions();
-		Promise<List<SessionInfo>> promise = Promise.promise();
+		Promise<List<SessionInfo>> promise = promise();
 		runOnContext(v -> sendRpcCall(homePeerId, call).onComplete(promise));
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -527,9 +527,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		runningCheck();
 
 		RpcCall<Void> call = RpcCall.revokeSession(deviceId);
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> sendRpcCall(homePeerId, call).onComplete(promise));
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -546,7 +546,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Handshake hs = Handshake.friendRequest(hello, now);
 		PhotonFriendRequest request = new PhotonFriendRequest(userId, userIdentity.getId(), hello, now, now);
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			repository.putFriendRequest(request).compose(vv -> {
 				Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
@@ -561,7 +561,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 						});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -594,7 +594,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			long now = originTimestamp();
 			Handshake hs = Handshake.friendRequestAccept(sessionKey, now);
 
-			Promise<Void> promise = Promise.promise();
+			Promise<Void> promise = promise();
 			runOnContext(v -> {
 				Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
 				PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
@@ -614,27 +614,27 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			return promise.future();
 		});
 
-		return ContextualFuture.ofCaller(future);
+		return ContextualFuture.ofCaller(vertxContext, future);
 	}
 
 	@Override
 	public ContextualFuture<Optional<FriendRequest>> getFriendRequest(Id userId) {
 		Objects.requireNonNull(userId, "userId");
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.getFriendRequest(userId).map(fr -> Optional.ofNullable(fr)));
+		return ContextualFuture.ofCaller(vertxContext, repository.getFriendRequest(userId).map(fr -> Optional.ofNullable(fr)));
 	}
 
 	@Override
 	public ContextualFuture<List<FriendRequest>> getFriendRequests() {
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.getFriendRequests());
+		return ContextualFuture.ofCaller(vertxContext, repository.getFriendRequests());
 	}
 
 	@Override
 	public ContextualFuture<Boolean> removeFriendRequest(Id userId) {
 		Objects.requireNonNull(userId, "userId");
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.removeFriendRequest(userId));
+		return ContextualFuture.ofCaller(vertxContext, repository.removeFriendRequest(userId));
 	}
 
 	@Override
@@ -645,13 +645,13 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (userIds.isEmpty())
 			return ContextualFuture.succeededFuture(false);
 
-		return ContextualFuture.ofCaller(repository.removeFriendRequests(userIds));
+		return ContextualFuture.ofCaller(vertxContext, repository.removeFriendRequests(userIds));
 	}
 
 	@Override
 	public ContextualFuture<Void> clearFriendRequests() {
 		runningCheck();
-		return ContextualFuture.ofCaller(repository.clearFriendRequests());
+		return ContextualFuture.ofCaller(vertxContext, repository.clearFriendRequests());
 	}
 
 	private Future<Contact> addFriendInternal(Id id, byte[] sessionKey, @Nullable String remark) {
@@ -699,9 +699,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			return ContextualFuture.failedFuture(new IllegalArgumentException("Cannot add yourself as a friend"));
 
 		byte[] sk = selfContext.encrypt(sessionKey);
-		Promise<Contact> promise = Promise.promise();
+		Promise<Contact> promise = promise();
 		runOnContext(v -> addFriendInternal(id, sk, remark).onComplete(promise));
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -712,9 +712,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (id.equals(getUserId()))
 			return ContextualFuture.failedFuture(new IllegalArgumentException("Cannot block yourself"));
 
-		Promise<Contact> promise = Promise.promise();
+		Promise<Contact> promise = promise();
 		runOnContext(v -> blockUserInternal(id).onComplete(promise));
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	private Future<Contact> blockUserInternal(Id id) {
@@ -766,7 +766,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		NewChannelInfo params = new NewChannelInfo(sessionId, sessionKey,
 				permission, name, notice, announce);
 
-		Promise<Channel> promise = Promise.promise();
+		Promise<Channel> promise = promise();
 		runOnContext(v -> {
 			// 1. Request to create a channel
 			RpcCall<ChannelInfo> createChannelCall = RpcCall.createChannel(params);
@@ -793,7 +793,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -801,7 +801,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channelId, "channelId");
 		runningCheck();
 
-		Promise<Boolean> promise = Promise.promise();
+		Promise<Boolean> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -826,7 +826,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -858,7 +858,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			return ContextualFuture.failedFuture("Invalid session key");
 		}
 
-		Promise<Channel> promise = Promise.promise();
+		Promise<Channel> promise = promise();
 		runOnContext(v -> {
 			// 2. check if joined the channel already
 			channel(ticket.getChannelId()).compose(existing -> {
@@ -900,7 +900,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -908,7 +908,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channelId, "channelId");
 		runningCheck();
 
-		Promise<Boolean> promise = Promise.promise();
+		Promise<Boolean> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -931,7 +931,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -939,7 +939,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channelId, "channelId");
 		runningCheck();
 
-		Promise<InviteTicket> promise = Promise.promise();
+		Promise<InviteTicket> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -991,7 +991,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1000,7 +1000,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(newOwner, "newOwner");
 		runningCheck();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -1026,7 +1026,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1036,7 +1036,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 		final Signature.KeyPair keypair = sessionKeypair != null ? sessionKeypair : Signature.KeyPair.random();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			getOrCreateConversation(channelId).compose(conv -> {
 				if (!conv.isChannel())
@@ -1063,7 +1063,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1071,7 +1071,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channel, "channel");
 		runningCheck();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			channel(channel.getId()).compose(origin -> {
 				if (origin == null)
@@ -1102,7 +1102,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1116,7 +1116,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("Role " + role + " is not allowed");
 		runningCheck();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -1139,7 +1139,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1150,7 +1150,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("No members specified");
 		runningCheck();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -1176,7 +1176,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1187,7 +1187,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("No members specified");
 		runningCheck();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -1213,7 +1213,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1224,7 +1224,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("No members specified");
 		runningCheck();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			channel(channelId).compose(channel -> {
 				if (channel == null)
@@ -1250,17 +1250,17 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
 	public ContextualFuture<Optional<Contact>> getContact(Id contactId) {
 		Objects.requireNonNull(contactId, "contactId");
 		runningCheck();
-		return ContextualFuture.ofCaller(contactCache.get(contactId).compose(c -> {
+		return ContextualFuture.ofCaller(vertxContext, contactCache.get(contactId).compose(c -> {
 			if (c instanceof PhotonChannel ch)
 				// TODO: should we call refreshChannel() here
-				return Future.fromCompletionStage(ch.loadMembers()).map(v -> Optional.of(ch));
+				return ContextualFuture.toVertxFuture(ch.loadMembers()).map(v -> Optional.of(ch));
 
 			return Future.succeededFuture(Optional.ofNullable(c));
 		}));
@@ -1281,7 +1281,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			// Return a **mutable** list
 			return new ArrayList<>(result.values());
 		});
-		return ContextualFuture.ofCaller(future);
+		return ContextualFuture.ofCaller(vertxContext, future);
 	}
 
 	@Override
@@ -1289,7 +1289,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(contact, "contact");
 		runningCheck();
 
-		Promise<Contact> promise = Promise.promise();
+		Promise<Contact> promise = promise();
 		runOnContext(v -> {
 			contact(contact.getId()).compose(origin -> {
 				if (origin == null)
@@ -1325,7 +1325,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	@Override
@@ -1336,11 +1336,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		runningCheck();
 
 		List<Id> ids = List.copyOf(contactIds);
-		Promise<Boolean> promise = Promise.promise();
+		Promise<Boolean> promise = promise();
 		runOnContext(v -> {
 			removeContactsInternal(ids).map(true).onComplete(promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	private Future<Void> removeContactsInternal(List<Id> contactIds) {
@@ -1357,7 +1357,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	public ContextualFuture<Void> clearContacts() {
 		runningCheck();
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = promise();
 		runOnContext(v -> {
 			ContactMutation mutation = ContactMutation.clear(contactsRevision);
 			RpcCall<Integer> call = RpcCall.contactMutate(mutation);
@@ -1368,7 +1368,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 					})
 			).onComplete((Promise<@Nullable Void>) promise);
 		});
-		return ContextualFuture.ofCaller(promise.future());
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	private SessionContext sessionContextFactory(PhotonContact contact) {
@@ -1500,7 +1500,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		msg.setConversationId(msg.getRecipient());
 		msg.setFrom(getUserId());
 
-		Promise<Message> promise = Promise.promise();
+		Promise<Message> promise = promise();
 		Context vertxContext = Objects.requireNonNull(this.vertxContext, "vertxContext");
 		vertxContext.runOnContext(v ->
 				repository.putMessage(msg).compose(vv -> sendMessageInternal(msg))
@@ -1725,7 +1725,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (config.getServiceEndpoint() == null) {
 			Node node = Objects.requireNonNull(this.node, "INTERNAL ERROR: inconsistent state - node not initialized");
 			log.info("Looking up service peer {} ...", config.getServicePeerId());
-			return Future.fromCompletionStage(node.findPeer(config.getServicePeerId())).compose(p -> {
+			return ContextualFuture.toVertxFuture(node.findPeer(config.getServicePeerId())).compose(p -> {
 				if (p.isEmpty()) {
 					log.error("Service peer not found {}", config.getServicePeerId());
 					return Future.failedFuture("Service peer not found: " + config.getServicePeerId());

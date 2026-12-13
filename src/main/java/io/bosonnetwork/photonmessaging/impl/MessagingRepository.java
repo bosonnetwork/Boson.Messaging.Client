@@ -386,7 +386,7 @@ class MessagingRepository {
 				PhotonChannel channel = new PhotonChannel(r.id(), Objects.requireNonNull(r.sessionKey()),
 						ch.owner(), Channel.Permission.valueOf(ch.permission()), r.name(), ch.notice(), ch.announce(),
 						r.remark(), r.tags(), r.muted(), r.blocked(), r.createdAt(), r.updatedAt(), r.revision());
-				channel.setMembersLoader(this::loadMembersOnContext);
+				channel.setMembersLoader(clientContext, this::loadMembersOnContext);
 				yield channel;
 			}
 			case AUTO -> new AutoContact(r.id(), r.name(), r.remark(), r.tags(),
@@ -418,7 +418,7 @@ class MessagingRepository {
 	// the underlying write failed.
 	private void wireMembersLoader(Contact contact) {
 		if (contact instanceof PhotonChannel pc)
-			pc.setMembersLoader(this::loadMembersOnContext);
+			pc.setMembersLoader(clientContext, this::loadMembersOnContext);
 	}
 
 	private Future<List<ChannelMember>> loadMembersOnContext(Id channelId) {

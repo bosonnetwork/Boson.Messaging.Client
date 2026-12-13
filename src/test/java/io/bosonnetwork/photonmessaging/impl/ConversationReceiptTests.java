@@ -23,6 +23,7 @@
 package io.bosonnetwork.photonmessaging.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -204,6 +205,22 @@ class ConversationReceiptTests {
 
 		assertSame(cached, await(client.getConversations()).get(0));
 		assertReceipt(cached.getLastMessage().orElseThrow(), DeliveryStatus.EXPIRED);
+	}
+
+	@Test
+	void plainJavaCallersKeepAVertxContextForLateHandlers() throws Exception {
+		var loaded = client.getMessagesBefore(Id.random(), Long.MAX_VALUE, 10, 0);
+		await(loaded);
+		await(loaded.thenApplyAsync(messages -> {
+			assertTrue(Context.isOnWorkerThread());
+			Context ctx = Vertx.currentContext();
+			assertNotNull(ctx);
+			assertSame(vertx, ctx.owner());
+			return ctx;
+		}).thenAccept(owner -> {
+			assertSame(owner, Vertx.currentContext());
+			assertTrue(Context.isOnEventLoopThread());
+		}));
 	}
 
 	@Test
