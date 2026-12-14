@@ -61,7 +61,7 @@ import io.bosonnetwork.photonmessaging.MessagingStore.StoredContact;
 import io.bosonnetwork.photonmessaging.MessagingStore.StoredConversation;
 import io.bosonnetwork.photonmessaging.MessagingStore.StoredMessage;
 import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
-import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
 @ExtendWith(VertxExtension.class)
 class ConversationReceiptTests {
@@ -144,7 +144,7 @@ class ConversationReceiptTests {
 	private void receive(StoredMessage message, DeliveryStatus status) throws Exception {
 		MessageDeliveryReceipt receipt = new MessageDeliveryReceipt(message.id(), status,
 				status == DeliveryStatus.DELIVERED ? null : "delivery reason", 123L);
-		await(ContextualFuture.callOnContext(Objects.requireNonNull(client.vertxContext()),
+		await(VertxContext.call(Objects.requireNonNull(client.vertxContext()),
 				() -> client.processDeliveryReceipt(receipt)));
 	}
 
@@ -276,7 +276,7 @@ class ConversationReceiptTests {
 		PhotonMessage<MessageContent> echo = new PhotonMessage<>(original.id(), peer, Message.Type.CONTENT_MESSAGE,
 				original.createdAt(), MessageContent.text("cached preview"));
 		echo.setConversationId(peer);
-		await(ContextualFuture.callOnContext(Objects.requireNonNull(client.vertxContext()), () -> {
+		await(VertxContext.call(Objects.requireNonNull(client.vertxContext()), () -> {
 			((PhotonConversation) cached).update(echo);
 			return Future.succeededFuture();
 		}));

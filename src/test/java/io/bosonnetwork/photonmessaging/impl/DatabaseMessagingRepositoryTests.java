@@ -1,10 +1,6 @@
 package io.bosonnetwork.photonmessaging.impl;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import net.datafaker.Faker;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,7 +16,18 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
-import net.datafaker.Faker;
+
+import io.bosonnetwork.Id;
+import io.bosonnetwork.crypto.Random;
+import io.bosonnetwork.photonmessaging.Channel;
+import io.bosonnetwork.photonmessaging.Contact;
+import io.bosonnetwork.photonmessaging.DeliveryStatus;
+import io.bosonnetwork.photonmessaging.FriendRequest;
+import io.bosonnetwork.photonmessaging.Message;
+import io.bosonnetwork.photonmessaging.impl.database.PostgresDatabase;
+import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
+import io.bosonnetwork.utils.FileUtils;
+import io.bosonnetwork.vertx.VertxContext;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -34,16 +41,11 @@ import io.vertx.junit5.Timeout;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 
-import io.bosonnetwork.Id;
-import io.bosonnetwork.crypto.Random;
-import io.bosonnetwork.photonmessaging.Channel;
-import io.bosonnetwork.photonmessaging.Contact;
-import io.bosonnetwork.photonmessaging.DeliveryStatus;
-import io.bosonnetwork.photonmessaging.FriendRequest;
-import io.bosonnetwork.photonmessaging.Message;
-import io.bosonnetwork.photonmessaging.impl.database.PostgresDatabase;
-import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
-import io.bosonnetwork.utils.FileUtils;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @ExtendWith(VertxExtension.class)
 @SuppressWarnings("CodeBlock2Expr")
@@ -75,10 +77,11 @@ public class DatabaseMessagingRepositoryTests {
 			System.err.println("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
 		}
 
+		VertxContext vertxContext = VertxContext.ofCurrentOrNew(vertx);
 		if (pgServer != null) {
 			DatabaseStore pgStore = new PostgresDatabase(pgServer.getDatabaseUri(), 4, "photon_test");
 			postgres = new MessagingRepository(pgStore);
-			f1 = postgres.initialize(vertx, null, c -> null)
+			f1 = postgres.initialize(vertxContext, c -> null)
 					.onSuccess(v -> dbs.add(Arguments.of("postgres", postgres)));
 		} else {
 			f1 = Future.succeededFuture(0);
@@ -88,7 +91,7 @@ public class DatabaseMessagingRepositoryTests {
 		String sqliteUri = "jdbc:sqlite:" + testDir.resolve("client.db");
 		DatabaseStore sqliteStore = new SqliteDatabase(sqliteUri, 1);
 		sqlite = new MessagingRepository(sqliteStore);
-		Future<Integer> f2 = sqlite.initialize(vertx, null, c -> null)
+		Future<Integer> f2 = sqlite.initialize(vertxContext, c -> null)
 				.onSuccess(v -> dbs.add(Arguments.of("sqlite", sqlite)));
 
 		Future.all(f1, f2).onComplete(context.succeedingThenComplete());
@@ -184,7 +187,7 @@ public class DatabaseMessagingRepositoryTests {
 				.compose(v -> repo.getAllChannelMembers(channelId))
 				.onComplete(context.succeeding(members -> {
 					context.verify(() -> assertEquals(2, members.size()));
-					
+
 					repo.refillChannelMembers(channelId, List.of(member1))
 							.compose(v -> repo.getAllChannelMembers(channelId))
 							.onComplete(context.succeeding(members2 -> {
@@ -202,7 +205,7 @@ public class DatabaseMessagingRepositoryTests {
 		DatabaseStore store = new SqliteDatabase("jdbc:sqlite:" + testDir.resolve("client-context.db"), 1);
 		MessagingRepository repo = new MessagingRepository(store);
 		try {
-			await(repo.initialize(vertx, client, c -> null));
+			await(repo.initialize(VertxContext.of(client), c -> null));
 
 			PhotonChannel channel = randomChannel();
 			Channel.Member owner = new ChannelMember(channel.getOwnerId(), Channel.Role.OWNER, System.currentTimeMillis());
@@ -234,7 +237,7 @@ public class DatabaseMessagingRepositoryTests {
 		};
 		MessagingRepository repo = new MessagingRepository(store);
 		try {
-			await(repo.initialize(vertx, null, c -> null));
+			await(repo.initialize(VertxContext.ofCurrentOrNew(vertx), c -> null));
 			PhotonMessage<MessageContent> message = randomMessage(Id.random());
 			assertFalse(await(repo.messageExists(message.getId())));
 			await(repo.putMessage(message));

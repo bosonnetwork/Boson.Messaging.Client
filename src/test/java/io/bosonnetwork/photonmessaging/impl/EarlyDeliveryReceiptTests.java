@@ -22,31 +22,16 @@
 
 package io.bosonnetwork.photonmessaging.impl;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Supplier;
 
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
-
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.junit.jupiter.api.io.TempDir;
-import io.vertx.junit5.VertxExtension;
-import io.vertx.junit5.VertxTestContext;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.Signature;
@@ -57,7 +42,22 @@ import io.bosonnetwork.photonmessaging.MessageDeliveryReceipt;
 import io.bosonnetwork.photonmessaging.MessageListener;
 import io.bosonnetwork.photonmessaging.MessagingStore.StoredMessage;
 import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
-import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import io.vertx.junit5.VertxExtension;
+import io.vertx.junit5.VertxTestContext;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @ExtendWith(VertxExtension.class)
 class EarlyDeliveryReceiptTests {
@@ -82,8 +82,6 @@ class EarlyDeliveryReceiptTests {
 
 	@BeforeEach
 	void setUp(Vertx vertx, VertxTestContext context) {
-		clientContext = vertx.getOrCreateContext();
-		listenerContext = vertx.getOrCreateContext();
 		store = new SqliteDatabase("jdbc:sqlite:" + directory.resolve("messages.db"), 1) {
 			@Override
 			public Future<Long> putMessage(StoredMessage message) {
@@ -115,6 +113,8 @@ class EarlyDeliveryReceiptTests {
 				.servicePeerId(Id.of(Signature.KeyPair.random().publicKey().bytes()))
 				.serviceEndpoint("mqtt://127.0.0.1:1883").dataDir(directory).store(store).build();
 		client = new PhotonMessagingClient(vertx, null, config);
+		clientContext = client.vertxContext();
+		listenerContext = VertxContext.ofNew(vertx).context();
 		listenerContext.runOnContext(v -> {
 			client.addMessageListener(new MessageListener() {
 				public void onMessage(Message message) {
@@ -140,8 +140,8 @@ class EarlyDeliveryReceiptTests {
 		store.close().onComplete(context.succeedingThenComplete());
 	}
 
-	private Future<Void> run(Supplier<Future<Void>> operation) {
-		return ContextualFuture.callOnContext(clientContext, operation);
+	private Future<Void> run(Callable<Future<Void>> operation) {
+		return VertxContext.call(clientContext, operation);
 	}
 
 	private Future<Void> awaitReceipt() {
@@ -375,7 +375,7 @@ class EarlyDeliveryReceiptTests {
 	@Test
 	void fullShutdownDiscardsEarlyReceipts(Vertx vertx, VertxTestContext context) {
 		Id id = Id.random();
-		run(() -> client.processDeliveryReceipt(receipt(id)).compose(v -> client.undeploy())
+		run(() -> client.processDeliveryReceipt(receipt(id)).compose(v -> client.stopInternal())
 				.compose(v -> store.open(vertx)).compose(v -> store.putMessage(row(id)))
 				.compose(rid -> client.applyCachedDeliveryReceipt(id)).map(v -> {
 					context.verify(() -> { assertEquals(0, updates); assertTrue(received.isEmpty()); });
