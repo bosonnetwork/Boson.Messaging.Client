@@ -37,6 +37,7 @@ import io.bosonnetwork.Id;
 import io.bosonnetwork.json.Json;
 import io.bosonnetwork.photonmessaging.DeliveryStatus;
 import io.bosonnetwork.photonmessaging.Message;
+import io.bosonnetwork.vertx.VertxContext;
 import io.bosonnetwork.photonmessaging.MessageDeliveryReceipt;
 import io.bosonnetwork.photonmessaging.impl.rpc.RpcRequest;
 import io.bosonnetwork.photonmessaging.impl.rpc.RpcResponse;
@@ -302,6 +303,10 @@ public class PhotonMessage<P> implements Message, DeviceOriginated {
 
 	protected void prepareForSending() {
 		this.sentPromise = Promise.promise();
+	}
+
+	protected void prepareForSending(VertxContext context) {
+		this.sentPromise = context.promise();
 	}
 
 	protected void sent() {

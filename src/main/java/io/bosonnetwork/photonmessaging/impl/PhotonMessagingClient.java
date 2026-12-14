@@ -43,12 +43,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
-import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.net.TrustOptions;
@@ -60,6 +58,7 @@ import io.vertx.mqtt.messages.MqttSubAckMessage;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import io.bosonnetwork.CryptoContext;
 import io.bosonnetwork.Id;
@@ -109,12 +108,14 @@ import io.bosonnetwork.photonmessaging.impl.rpc.RpcCall;
 import io.bosonnetwork.photonmessaging.impl.rpc.RpcRequest;
 import io.bosonnetwork.photonmessaging.impl.rpc.RpcResponse;
 import io.bosonnetwork.utils.Base58;
-import io.bosonnetwork.vertx.BosonVerticle;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
 @SuppressWarnings("CodeBlock2Expr")
-public class PhotonMessagingClient extends BosonVerticle implements MessagingClient {
-	private final Vertx vertx;
+public class PhotonMessagingClient implements MessagingClient {
+	private static final long NO_TIMER = -1L;
+
+	private final VertxContext context;
 	private final @Nullable Node node;
 	private final Configuration config;
 
@@ -126,6 +127,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 	private @Nullable URI serviceEndpoint;
 	private @Nullable MqttClient mqttClient;
+	private @Nullable MqttClient connectingClient;
 	private int failures;
 	private final PhotonMessagingListeners listeners;
 	private final MessagingRepository repository;
@@ -133,8 +135,8 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	private volatile int contactsRevision;
 	private final AtomicLong lastOriginTimestamp = new AtomicLong();
 	// Contact syncs are applied one at a time, in arrival order (see enqueueContactSync).
-	// Confined to the event-loop context, like the in-flight collections below.
-	private Future<Void> contactSyncChain = Future.succeededFuture();
+	// Confined to the client's event-loop context, like the in-flight collections below.
+	private Future<Void> contactSyncChain;
 	private int contactSyncGeneration;
 	private final AsyncCache<Id, PhotonContact> contactCache;
 	// Removed channel metadata is only for delayed leave notifications, never ordinary lookups.
@@ -143,11 +145,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	// A receipt can arrive while another device's outbox copy is still being decrypted or stored.
 	private final AsyncCache<Id, MessageDeliveryReceipt> earlyReceipts;
 
-	// Thread-confinement invariant: these collections are accessed ONLY on this verticle's
+	// Thread-confinement invariant: these collections are accessed ONLY on this client's
 	// event-loop context (from sendMessageInternal/sendRpcCall, which public methods reach
-	// via runOnContext, and from the MQTT publish/response handlers which run on the same
+	// via context.call, and from the MQTT publish/response handlers which run on the same
 	// context). They are therefore intentionally plain HashMaps/HashSets, not concurrent
-	// collections. Do not touch them from any other thread without marshaling onto vertxContext first.
+	// collections. Do not touch them from any other thread without marshaling onto context first.
 	private final Map<Integer, PhotonMessage<?>> inflightMessages;
 	private final Map<Long, RpcCall<?>> inflightRpcCalls;
 
@@ -157,28 +159,32 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	// hang forever. Parking the id here lets the registration see it and complete the message at once.
 	private final Set<Integer> earlyAcknowledgements;
 
-	// -1 means "no maintenance timer scheduled". Vert.x timer ids are non-negative and start at 0,
+	// NO_TIMER (-1) means "no timer scheduled". Vert.x timer ids are non-negative and start at 0,
 	// so 0 is a valid id and cannot be used as the unset sentinel.
-	private long periodicTimer = -1;
+	private long periodicTimer = NO_TIMER;
+	private long reconnectTimer = NO_TIMER;
 
 	private volatile boolean connected;
 	private volatile boolean ready;
 
-	// -1 means "no readiness watchdog scheduled" (see periodicTimer note on the sentinel). Armed when
+	// NO_TIMER (-1) means "no readiness watchdog scheduled" (see periodicTimer note on the sentinel). Armed when
 	// the MQTT connection is established (CONNACK) and cancelled once the mandatory startup contact-sync
 	// has completed. The service re-pushes contact-sync on every healthy (re)connect, so a connection
 	// that is established yet never delivers the sync is half-open/unhealthy; when this fires we force a
 	// reconnect to re-establish a live channel that re-triggers the push. Confined to the event-loop
 	// context (armed/cancelled only from the MQTT lifecycle callbacks), so a plain long is safe.
-	private long readinessWatchdogTimer = -1;
+	private long readinessWatchdogTimer = NO_TIMER;
 
 	// Lifecycle gate and running status in one. The client is restartable: start() flips
 	// false -> true and stop() flips true -> false via compareAndSet, so both are atomic and
 	// idempotent (extra/concurrent calls are no-ops). A fresh start() after a completed stop() is
-	// safe because the internal Vert.x is recreated in start(), the repository pool is recreated by
-	// deploy()'s repository.initialize(), and deploy() rebuilds the caches and resets the connection
-	// flags.
+	// safe because start() re-initializes the repository and resets connection/retry state while
+	// reusing this client's dedicated VertxContext.
 	private final AtomicBoolean running = new AtomicBoolean(false);
+	// Incremented on each start() on the client context so in-flight async work (repository init,
+	// peer lookup, MQTT connect/subscribe, timers, close callbacks) from a superseded run cannot
+	// interfere with a subsequent stop() or restart.
+	private int runGeneration;
 
 	private static final Logger log = LoggerFactory.getLogger(PhotonMessagingClient.class);
 
@@ -211,7 +217,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (v == null)
 			v = node != null ? node.unwrap(Vertx.class).orElse(null) : null;
 
-		this.vertx = Objects.requireNonNull(v, "No Vertx instance available: provide a Vertx, or a Node that exposes one");
+		Objects.requireNonNull(v, "No Vertx instance available: provide a Vertx, or a Node that exposes one");
+		this.context = VertxContext.ofNew(v);
+		this.contactSyncChain = this.context.succeededFuture();
 		this.config = Objects.requireNonNull(config, "config");
 		this.node = config.getServiceEndpoint() == null ? Objects.requireNonNull(node, "node") : node;
 
@@ -279,6 +287,10 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		this.listeners = new PhotonMessagingListeners();
 		this.connected = false;
 		this.ready = false;
+	}
+
+	Context vertxContext() {
+		return context.context();
 	}
 
 	/**
@@ -386,27 +398,55 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 	@Override
 	public ContextualFuture<Void> start() {
-		// Atomic + idempotent false -> true: only a stopped instance actually deploys; concurrent/
+		// Atomic + idempotent false -> true: only a stopped instance actually starts; concurrent/
 		// extra start() calls are no-ops. A start() after a completed stop() restarts the client.
 		if (!running.compareAndSet(false, true))
 			return ContextualFuture.succeededFuture();
 
-		return ContextualFuture.ofCaller(vertx.deployVerticle(this).<Void>mapEmpty()
-				.onFailure(e -> {
-					// Roll back so the client can be started again; don't leak the internal Vertx.
-					running.set(false);
-				}));
+		Future<Void> startFuture = context.call(() -> {
+			if (!running.get())
+				return context.succeededFuture();
+
+			final int generation = ++runGeneration;
+			this.connected = false;
+			this.ready = false;
+			this.failures = 0;
+
+			return repository.initialize(context, this::sessionContextFactory)
+					.compose(v -> {
+						if (!isCurrentRun(generation))
+							return generation == runGeneration ? context.onContext(repository.close()) : context.succeededFuture();
+						return connect(generation);
+					})
+					.onSuccess(v -> {
+						if (isCurrentRun(generation)) {
+							cancelPeriodicTimer();
+							periodicTimer = context.setPeriodic(CACHE_MAINTENANCE_INTERVAL_MS, this::periodicCheck);
+						}
+					})
+					.recover(e -> {
+						if (!isCurrentRun(generation))
+							return context.failedFuture(e);
+						// Roll back so the client can be started again and close any opened repository.
+						running.set(false);
+						return stopInternal().transform(ignored -> context.failedFuture(e));
+					});
+		});
+
+		return ContextualFuture.ofCaller(startFuture);
+	}
+
+	private boolean isCurrentRun(int generation) {
+		return running.get() && generation == runGeneration;
 	}
 
 	@Override
 	public ContextualFuture<Void> stop() {
-		// Atomic + idempotent true -> false: only a running instance actually undeploys.
+		// Atomic + idempotent true -> false: only a running instance actually stops.
 		if (!running.compareAndSet(true, false))
 			return ContextualFuture.succeededFuture();
 
-		Future<Void> future = vertx.undeploy(deploymentID())
-				.andThen(ar -> selfContext.resetNonce());
-		return ContextualFuture.ofCaller(future);
+		return ContextualFuture.ofCaller(stopInternal());
 	}
 
 	@Override
@@ -439,14 +479,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	public ContextualFuture<Optional<Conversation>> getConversation(Id conversationId) {
 		Objects.requireNonNull(conversationId, "conversationId");
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, conversationCache.get(conversationId).map(Optional::ofNullable));
+		return ContextualFuture.ofCaller(context.context(), conversationCache.get(conversationId).map(Optional::ofNullable));
 	}
 
 	@Override
 	public ContextualFuture<List<Conversation>> getConversations() {
 		runningCheck();
 
-		Future<List<Conversation>> future = callOnContext(() -> ContextualFuture.onCaller(repository.getAllConversations()).map(convs -> {
+		Future<List<Conversation>> future = context.call(() -> context.onContext(repository.getAllConversations()).map(convs -> {
 			// keep the order, overlay the cached conversations
 			Map<Id, Conversation> conversations = new LinkedHashMap<>();
 			for (Conversation c : convs) {
@@ -474,7 +514,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Future<Boolean> future = repository.removeConversations(conversationIds).onSuccess(removed ->
 				conversationIds.forEach(id -> conversationCache.synchronous().invalidate(id))
 		);
-		return ContextualFuture.ofCaller(vertxContext, future);
+		return ContextualFuture.ofCaller(context.context(), future);
 	}
 
 	@Override
@@ -483,7 +523,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (limit <= 0 || offset < 0)
 			throw new IllegalArgumentException("limit and offset must be positive");
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.getMessagesBefore(conversationId, until, limit, offset).map(List::copyOf));
+		return ContextualFuture.ofCaller(context.context(), repository.getMessagesBefore(conversationId, until, limit, offset).map(List::copyOf));
 	}
 
 	@Override
@@ -492,7 +532,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (begin > end)
 			throw new IllegalArgumentException("begin must be less than or equal to end");
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.getMessagesInRange(conversationId, begin, end).map(List::copyOf));
+		return ContextualFuture.ofCaller(context.context(), repository.getMessagesInRange(conversationId, begin, end).map(List::copyOf));
 	}
 
 	@Override
@@ -501,14 +541,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (messageIds.isEmpty())
 			return ContextualFuture.succeededFuture(true);
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.removeMessages(messageIds));
+		return ContextualFuture.ofCaller(context.context(), repository.removeMessages(messageIds));
 	}
 
 	@Override
 	public ContextualFuture<Boolean> removeMessages(Id conversationId) {
 		Objects.requireNonNull(conversationId, "conversationId");
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.removeMessagesByConversation(conversationId));
+		return ContextualFuture.ofCaller(context.context(), repository.removeMessagesByConversation(conversationId));
 	}
 
 	@Override
@@ -516,9 +556,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		runningCheck();
 
 		RpcCall<List<SessionInfo>> call = RpcCall.listSessions();
-		Promise<List<SessionInfo>> promise = promise();
-		runOnContext(v -> sendRpcCall(homePeerId, call).onComplete(promise));
-		return ContextualFuture.ofCaller(promise);
+		return ContextualFuture.ofCaller(context.call(() -> sendRpcCall(homePeerId, call)));
 	}
 
 	@Override
@@ -527,9 +565,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		runningCheck();
 
 		RpcCall<Void> call = RpcCall.revokeSession(deviceId);
-		Promise<Void> promise = promise();
-		runOnContext(v -> sendRpcCall(homePeerId, call).onComplete(promise));
-		return ContextualFuture.ofCaller(promise);
+		return ContextualFuture.ofCaller(context.call(() -> sendRpcCall(homePeerId, call)));
 	}
 
 	@Override
@@ -546,22 +582,19 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Handshake hs = Handshake.friendRequest(hello, now);
 		PhotonFriendRequest request = new PhotonFriendRequest(userId, userIdentity.getId(), hello, now, now);
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			repository.putFriendRequest(request).compose(vv -> {
-				Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
-				PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
-						userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
-				log.trace("Sending friend request to {}", userId);
-				return sendMessageInternal(message).compose(packetId -> Future.<Void>succeededFuture(),
-						error -> {
-							log.error("Failed to send friend request to {}", userId, error);
-							repository.removeFriendRequest(userId);
-							return Future.failedFuture(error);
-						});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+		return ContextualFuture.ofCaller(context.call(() ->
+				context.onContext(repository.putFriendRequest(request)).compose(vv -> {
+					Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
+					PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
+							userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
+					log.trace("Sending friend request to {}", userId);
+					return sendMessageInternal(message).compose(packetId -> context.succeededFuture(),
+							error -> {
+								log.error("Failed to send friend request to {}", userId, error);
+								repository.removeFriendRequest(userId);
+								return context.failedFuture(error);
+							});
+				})));
 	}
 
 	@Override
@@ -588,53 +621,50 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				return fr;
 			});
 		}).compose(fr -> {
-			PhotonFriendRequest request = (PhotonFriendRequest) fr;
+			PhotonFriendRequest request = (PhotonFriendRequest) Objects.requireNonNull(fr);
 			Signature.KeyPair sessionKeypair = Signature.KeyPair.random();
 			byte[] sessionKey = sessionKeypair.privateKey().bytes();
 			long now = originTimestamp();
 			Handshake hs = Handshake.friendRequestAccept(sessionKey, now);
 
-			Promise<Void> promise = promise();
-			runOnContext(v -> {
+			return context.call(() -> {
 				Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
 				PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
 						userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
 				log.trace("Sending friend request accept to {}", userId);
-				sendMessageInternal(message).compose(packetId -> {
+				return sendMessageInternal(message).compose(packetId -> {
 					request.accept();
 					log.trace("Friend request accept sent to {}", userId);
-					return repository.putFriendRequest(request).compose(vv -> {
+					return context.onContext(repository.putFriendRequest(request)).compose(vv -> {
 						log.trace("Friend request accepted, adding to contacts");
 						byte[] sk = selfContext.encrypt(sessionKey);
-						return addFriendInternal(userId, sk, null).<Void>mapEmpty();
+						return addFriendInternal(userId, sk, null).mapEmpty();
 					});
-				}).onComplete(promise);
+				});
 			});
-
-			return promise.future();
 		});
 
-		return ContextualFuture.ofCaller(vertxContext, future);
+		return ContextualFuture.ofCaller(context.context(), future);
 	}
 
 	@Override
 	public ContextualFuture<Optional<FriendRequest>> getFriendRequest(Id userId) {
 		Objects.requireNonNull(userId, "userId");
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.getFriendRequest(userId).map(fr -> Optional.ofNullable(fr)));
+		return ContextualFuture.ofCaller(context.context(), repository.getFriendRequest(userId).map(Optional::ofNullable));
 	}
 
 	@Override
 	public ContextualFuture<List<FriendRequest>> getFriendRequests() {
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.getFriendRequests());
+		return ContextualFuture.ofCaller(context.context(), repository.getFriendRequests());
 	}
 
 	@Override
 	public ContextualFuture<Boolean> removeFriendRequest(Id userId) {
 		Objects.requireNonNull(userId, "userId");
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.removeFriendRequest(userId));
+		return ContextualFuture.ofCaller(context.context(), repository.removeFriendRequest(userId));
 	}
 
 	@Override
@@ -645,13 +675,13 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (userIds.isEmpty())
 			return ContextualFuture.succeededFuture(false);
 
-		return ContextualFuture.ofCaller(vertxContext, repository.removeFriendRequests(userIds));
+		return ContextualFuture.ofCaller(context.context(), repository.removeFriendRequests(userIds));
 	}
 
 	@Override
 	public ContextualFuture<Void> clearFriendRequests() {
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, repository.clearFriendRequests());
+		return ContextualFuture.ofCaller(context.context(), repository.clearFriendRequests());
 	}
 
 	private Future<Contact> addFriendInternal(Id id, byte[] sessionKey, @Nullable String remark) {
@@ -675,7 +705,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		RpcCall<Integer> call = RpcCall.contactMutate(mutation);
 		return sendRpcCall(homePeerId, call).compose(revision -> {
 			Contact contact = friend.edit().setRevision(revision).build();
-			return repository.putContact(revision, contact).map(vv -> {
+			return context.onContext(repository.putContact(revision, contact)).map(vv -> {
 				advanceContactsRevision(revision);
 				// A locally triggered add deliberately does NOT fire onContactAdded: that callback is
 				// reserved for cross-device sync mutations, which raise it on the user's OTHER devices
@@ -698,10 +728,10 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (id.equals(getUserId()))
 			return ContextualFuture.failedFuture(new IllegalArgumentException("Cannot add yourself as a friend"));
 
-		byte[] sk = selfContext.encrypt(sessionKey);
-		Promise<Contact> promise = promise();
-		runOnContext(v -> addFriendInternal(id, sk, remark).onComplete(promise));
-		return ContextualFuture.ofCaller(promise);
+		return ContextualFuture.ofCaller(context.call(() -> {
+			byte[] sk = selfContext.encrypt(sessionKey);
+			return addFriendInternal(id, sk, remark);
+		}));
 	}
 
 	@Override
@@ -712,13 +742,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (id.equals(getUserId()))
 			return ContextualFuture.failedFuture(new IllegalArgumentException("Cannot block yourself"));
 
-		Promise<Contact> promise = promise();
-		runOnContext(v -> blockUserInternal(id).onComplete(promise));
-		return ContextualFuture.ofCaller(promise);
+		return ContextualFuture.ofCaller(context.call(() -> blockUserInternal(id)));
 	}
 
 	private Future<Contact> blockUserInternal(Id id) {
-		return contact(id).compose(existing -> {
+		return (Future<Contact>) contact(id).compose(existing -> {
 			if (existing != null) {
 				if (existing.getType() == Contact.Type.CHANNEL)
 					return Future.failedFuture(new IllegalArgumentException("Not a user: " + id + " is a channel"));
@@ -728,11 +756,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 				// A contact already: blocking is the contact's own blocked state, updated and synced like
 				// any other contact edit.
-				PhotonContact blocked = (PhotonContact) existing.edit().setBlocked(true).build();
+				PhotonContact blocked = existing.edit().setBlocked(true).build();
 				ContactMutation mutation = ContactMutation.update(contactsRevision, blocked.toOpaque(selfContext));
 				return sendRpcCall(homePeerId, RpcCall.contactMutate(mutation)).compose(revision -> {
-					Contact updated = ((ContactEditor) blocked.edit()).setRevision(revision).build();
-					return repository.putContacts(revision, List.of(updated)).map(vv -> {
+					Contact updated = blocked.edit().setRevision(revision).build();
+					return context.onContext(repository.putContacts(revision, List.of(updated))).map(vv -> {
 						advanceContactsRevision(revision);
 						contactCache.synchronous().invalidate(id);
 						return updated;
@@ -746,10 +774,10 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			AutoContact blocked = new AutoContact(id, null, null, null, false, true, now, now);
 			ContactMutation mutation = ContactMutation.add(contactsRevision, blocked.toOpaque(selfContext));
 			return sendRpcCall(homePeerId, RpcCall.contactMutate(mutation)).compose(revision ->
-					repository.putContact(revision, blocked).map(vv -> {
+					context.onContext(repository.putContact(revision, blocked)).map(vv -> {
 						advanceContactsRevision(revision);
 						contactCache.synchronous().invalidate(id);
-						return (Contact) blocked;
+						return blocked;
 					}));
 		});
 	}
@@ -762,23 +790,24 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 		Signature.KeyPair sessionKeypair = Signature.KeyPair.random();
 		Id sessionId = Id.of(sessionKeypair.publicKey().bytes());
-		byte[] sessionKey = selfContext.encrypt(sessionKeypair.privateKey().bytes());
-		NewChannelInfo params = new NewChannelInfo(sessionId, sessionKey,
-				permission, name, notice, announce);
+		byte[] rawSessionKey = sessionKeypair.privateKey().bytes();
 
-		Promise<Channel> promise = promise();
-		runOnContext(v -> {
+		return ContextualFuture.ofCaller(context.call(() -> {
+			byte[] sessionKey = selfContext.encrypt(rawSessionKey);
+			NewChannelInfo params = new NewChannelInfo(sessionId, sessionKey,
+					permission, name, notice, announce);
+
 			// 1. Request to create a channel
 			RpcCall<ChannelInfo> createChannelCall = RpcCall.createChannel(params);
-			sendRpcCall(homePeerId, createChannelCall).compose(ci -> {
+			return sendRpcCall(homePeerId, createChannelCall).compose(ci -> {
 				// 2. Save the channel locally
 				PhotonChannel channel = new PhotonChannel(ci.channelId(), sessionKey, ci.ownerId(), ci.permission(),
 						ci.name(), ci.notice(), ci.announce(), ci.createdAt(), ci.updateAt());
-				return repository.putContactLocally(channel).compose(vv -> {
+				return context.onContext(repository.putContactLocally(channel)).compose(vv -> {
 					if (!ci.members().isEmpty())
-						return repository.putChannelMembers(channel.getId(), ci.members()).map(channel);
+						return context.onContext(repository.putChannelMembers(channel.getId(), ci.members())).map(channel);
 					else
-						return Future.succeededFuture(channel);
+						return context.succeededFuture(channel);
 				});
 			}).compose(ch -> {
 				// 3. Add the channel as a new contact (sync cross all devices)
@@ -786,14 +815,13 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				RpcCall<Integer> addContactCall = RpcCall.contactMutate(mutation);
 				return sendRpcCall(homePeerId, addContactCall).compose(revision -> {
 					PhotonChannel channel = (PhotonChannel) ch.edit().setRevision(revision).build();
-					return repository.putContacts(revision, List.of(channel)).map(vv -> {
+					return context.onContext(repository.putContacts(revision, List.of(channel))).map(vv -> {
 						advanceContactsRevision(revision);
 						return channel;
 					});
 				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+			});
+		}));
 	}
 
 	@Override
@@ -801,32 +829,29 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channelId, "channelId");
 		runningCheck();
 
-		Promise<Boolean> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				if (!channel.getOwnerId().equals(getUserId()))
-					return Future.failedFuture(new InsufficientPermissionException("Only the owner can delete the channel"));
+					if (!channel.getOwnerId().equals(getUserId()))
+						return context.failedFuture(new InsufficientPermissionException("Only the owner can delete the channel"));
 
-				// 1. Request to delete the channel
-				RpcCall<Void> deleteChannelCall = RpcCall.deleteChannel();
-				return sendRpcCall(channelId, deleteChannelCall).compose(vv -> {
-					// 2. Remove the channel from the contact list (sync cross all devices)
-					ContactMutation mutation = ContactMutation.remove(contactsRevision, List.of(channelId));
-					RpcCall<Integer> removeContactCall = RpcCall.contactMutate(mutation);
-					return sendRpcCall(homePeerId, removeContactCall).compose(revision ->
-							repository.removeContacts(revision, List.of(channelId)).map(ignored -> {
-								advanceContactsRevision(revision);
-								contactCache.synchronous().invalidate(channelId);
-								return true;
-							})
-					);
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+					// 1. Request to delete the channel
+					RpcCall<Void> deleteChannelCall = RpcCall.deleteChannel();
+					return sendRpcCall(channelId, deleteChannelCall).compose(vv -> {
+						// 2. Remove the channel from the contact list (sync cross all devices)
+						ContactMutation mutation = ContactMutation.remove(contactsRevision, List.of(channelId));
+						RpcCall<Integer> removeContactCall = RpcCall.contactMutate(mutation);
+						return sendRpcCall(homePeerId, removeContactCall).compose(revision ->
+								context.onContext(repository.removeContacts(revision, List.of(channelId))).map(ignored -> {
+									advanceContactsRevision(revision);
+									contactCache.synchronous().invalidate(channelId);
+									return true;
+								})
+						);
+					});
+				})));
 	}
 
 	@Override
@@ -841,35 +866,34 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 		runningCheck();
 
-		// 1. check the session key is valid and re-encrypt with self-encryption context
-		final InviteTicket revisedTicket;
+		// 1. check the session key is valid
+		final byte[] rawSessionKey;
 		try {
-			byte[] sk = ticket.isNamedTicket() ?
+			rawSessionKey = ticket.isNamedTicket() ?
 					userIdentity.decrypt(ticket.getInviter(), ticket.getSessionKey()) :
 					ticket.getSessionKey();
-			Signature.KeyPair sessionKeypair = Signature.KeyPair.fromPrivateKey(sk);
+			Signature.KeyPair sessionKeypair = Signature.KeyPair.fromPrivateKey(rawSessionKey);
 			Id sessionId = Id.of(sessionKeypair.publicKey().bytes());
 			if (!ticket.getSessionId().equals(sessionId))
 				return ContextualFuture.failedFuture("Invalid ticket: session key not valid");
-
-			byte[] sessionKey = selfContext.encrypt(sk);
-			revisedTicket = ticket.revise(sessionKey);
 		} catch (CryptoException e) {
 			return ContextualFuture.failedFuture("Invalid session key");
 		}
 
-		Promise<Channel> promise = promise();
-		runOnContext(v -> {
+		return ContextualFuture.ofCaller(context.call(() -> {
+			byte[] sessionKey = selfContext.encrypt(rawSessionKey);
+			InviteTicket revisedTicket = ticket.revise(sessionKey);
+
 			// 2. check if joined the channel already
-			channel(ticket.getChannelId()).compose(existing -> {
+			return channel(ticket.getChannelId()).compose(existing -> {
 				if (existing == null || !existing.hasSessionKey())
-					return Future.succeededFuture(null);
+					return context.succeededFuture();
 
 				return existing.tryLoadMembers().compose(vv -> {
 					if (existing.hasMember(getUserId()))
-						return Future.failedFuture(new AlreadyMemberException("Already joined the channel"));
+						return context.failedFuture(new AlreadyMemberException("Already joined the channel"));
 
-					return Future.succeededFuture(null);
+					return context.succeededFuture();
 				});
 			}).compose(existing -> {
 				// 3. request to join the channel
@@ -879,11 +903,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 					PhotonChannel channel = new PhotonChannel(ci.channelId(), ci.sessionKey(), ci.ownerId(), ci.permission(),
 							ci.name(), ci.notice(), ci.announce(), ci.createdAt(), ci.updateAt());
-					return repository.putContactLocally(channel).compose(vv -> {
+					return context.onContext(repository.putContactLocally(channel)).compose(vv -> {
 						if (!ci.members().isEmpty())
-							return repository.putChannelMembers(channel.getId(), ci.members()).map(channel);
+							return context.onContext(repository.putChannelMembers(channel.getId(), ci.members())).map(channel);
 						else
-							return Future.succeededFuture(channel);
+							return context.succeededFuture(channel);
 					});
 				}).compose(ch -> {
 					// 4. add the channel as a new contact (sync cross all devices)
@@ -891,16 +915,15 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 					RpcCall<Integer> addContactCall = RpcCall.contactMutate(mutation);
 					return sendRpcCall(homePeerId, addContactCall).compose(revision -> {
 						PhotonChannel channel = (PhotonChannel) ch.edit().setRevision(revision).build();
-						return repository.putContacts(revision, List.of(channel)).map(vv -> {
+						return context.onContext(repository.putContacts(revision, List.of(channel))).map(vv -> {
 							advanceContactsRevision(revision);
 							contactCache.synchronous().invalidate(channel.getId());
 							return channel;
 						});
 					});
 				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+			});
+		}));
 	}
 
 	@Override
@@ -908,30 +931,27 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channelId, "channelId");
 		runningCheck();
 
-		Promise<Boolean> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				if (channel.getOwnerId().equals(getUserId()))
-					return Future.failedFuture(new InsufficientPermissionException("owner can not leave the channel"));
+					if (channel.getOwnerId().equals(getUserId()))
+						return context.failedFuture(new InsufficientPermissionException("owner can not leave the channel"));
 
-				RpcCall<Void> leaveChannelCall = RpcCall.leaveChannel();
-				return sendRpcCall(channelId, leaveChannelCall).compose(vv -> {
-					ContactMutation mutation = ContactMutation.remove(contactsRevision, List.of(channelId));
-					RpcCall<Integer> removeContactCall = RpcCall.contactMutate(mutation);
-					return sendRpcCall(homePeerId, removeContactCall).compose(revision ->
-							repository.removeContacts(revision, List.of(channelId)).map(ignored -> {
-								advanceContactsRevision(revision);
-								contactCache.synchronous().invalidate(channelId);
-								return true;
-							})
-					);
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+					RpcCall<Void> leaveChannelCall = RpcCall.leaveChannel();
+					return sendRpcCall(channelId, leaveChannelCall).compose(vv -> {
+						ContactMutation mutation = ContactMutation.remove(contactsRevision, List.of(channelId));
+						RpcCall<Integer> removeContactCall = RpcCall.contactMutate(mutation);
+						return sendRpcCall(homePeerId, removeContactCall).compose(revision ->
+								context.onContext(repository.removeContacts(revision, List.of(channelId))).map(ignored -> {
+									advanceContactsRevision(revision);
+									contactCache.synchronous().invalidate(channelId);
+									return true;
+								})
+						);
+					});
+				})));
 	}
 
 	@Override
@@ -939,59 +959,56 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channelId, "channelId");
 		runningCheck();
 
-		Promise<InviteTicket> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				return channel.tryLoadMembers().compose(vv -> {
-					Optional<Channel.Member> om = channel.getMember(getUserId());
-					if (om.isEmpty())
-						return Future.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
+					return channel.tryLoadMembers().compose(vv -> {
+						Optional<Channel.Member> om = channel.getMember(getUserId());
+						if (om.isEmpty())
+							return context.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
 
-					Channel.Member member = om.get();
-					Channel.Permission permission = channel.getPermission();
-					switch (permission) {
-						case PUBLIC, MEMBER_INVITE -> {
-							if (member.isBanned())
-								return Future.failedFuture(new InsufficientPermissionException("You are banned from the channel"));
+						Channel.Member member = om.get();
+						Channel.Permission permission = channel.getPermission();
+						switch (permission) {
+							case PUBLIC, MEMBER_INVITE -> {
+								if (member.isBanned())
+									return context.failedFuture(new InsufficientPermissionException("You are banned from the channel"));
+							}
+
+							case MODERATOR_INVITE -> {
+								if (!member.isModerator() && !member.isOwner())
+									return context.failedFuture(new InsufficientPermissionException("You are not a moderator of the channel"));
+							}
+
+							case OWNER_INVITE -> {
+								if (!member.isOwner())
+									return context.failedFuture(new InsufficientPermissionException("You are not the owner of the channel"));
+							}
 						}
 
-						case MODERATOR_INVITE -> {
-							if (!member.isModerator() && !member.isOwner())
-								return Future.failedFuture(new InsufficientPermissionException("You are not a moderator of the channel"));
+						if (invitee != null && channel.hasMember(invitee))
+							return context.failedFuture(new AlreadyMemberException("The invitee is already a member of the channel"));
+
+						try {
+							// TODO: why nonce is duplicated sometimes?
+							selfContext.resetNonce();
+							byte[] sk = selfContext.decrypt(channel.getSessionKey());
+							Signature.KeyPair sessionKeypair = Signature.KeyPair.fromPrivateKey(sk);
+							Id sessionId = Id.of(sessionKeypair.publicKey().bytes());
+
+							if (invitee != null)
+								sk = userIdentity.encrypt(invitee, sk);
+
+							InviteTicket ticket = InviteTicket.create(userIdentity, channelId, sessionId, invitee,
+									System.currentTimeMillis() + InviteTicket.DEFAULT_EXPIRATION, sk);
+							return context.succeededFuture(ticket);
+						} catch (CryptoException e) {
+							return context.failedFuture("Invalid process session key: " + e.getMessage());
 						}
-
-						case OWNER_INVITE -> {
-							if (!member.isOwner())
-								return Future.failedFuture(new InsufficientPermissionException("You are not the owner of the channel"));
-						}
-					}
-
-					if (invitee != null && channel.hasMember(invitee))
-						return Future.failedFuture(new AlreadyMemberException("The invitee is already a member of the channel"));
-
-					try {
-						// TODO: why nonce is duplicated sometimes?
-						selfContext.resetNonce();
-						byte[] sk = selfContext.decrypt(channel.getSessionKey());
-						Signature.KeyPair sessionKeypair = Signature.KeyPair.fromPrivateKey(sk);
-						Id sessionId = Id.of(sessionKeypair.publicKey().bytes());
-
-						if (invitee != null)
-							sk = userIdentity.encrypt(invitee, sk);
-
-						InviteTicket ticket = InviteTicket.create(userIdentity, channelId, sessionId, invitee,
-								System.currentTimeMillis() + InviteTicket.DEFAULT_EXPIRATION, sk);
-						return Future.succeededFuture(ticket);
-					} catch (CryptoException e) {
-						return Future.failedFuture("Invalid process session key: " + e.getMessage());
-					}
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+					});
+				})));
 	}
 
 	@Override
@@ -1000,33 +1017,30 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(newOwner, "newOwner");
 		runningCheck();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				if (!channel.getOwnerId().equals(getUserId()))
-					return Future.failedFuture(new InsufficientPermissionException("not owner"));
+					if (!channel.getOwnerId().equals(getUserId()))
+						return context.failedFuture(new InsufficientPermissionException("not owner"));
 
-				return channel.tryLoadMembers().compose(vv -> {
-					Optional<Channel.Member> om = channel.getMember(newOwner);
-					if (om.isEmpty())
-						return Future.failedFuture(new NotChannelMemberException("newOwner is not the member of channel"));
-					if (om.get().isBanned())
-						return Future.failedFuture(new NotChannelMemberException("newOwner is banned from the channel"));
+					return channel.tryLoadMembers().compose(vv -> {
+						Optional<Channel.Member> om = channel.getMember(newOwner);
+						if (om.isEmpty())
+							return context.failedFuture(new NotChannelMemberException("newOwner is not the member of channel"));
+						if (om.get().isBanned())
+							return context.failedFuture(new NotChannelMemberException("newOwner is banned from the channel"));
 
-					RpcCall<Void> call = RpcCall.transferChannelOwnership(newOwner);
-					return sendRpcCall(channelId, call).compose(vvv -> {
-						Contact updatedChannel = channel.editChannel().setOwnerId(newOwner).build();
-						return repository.putContactLocally(updatedChannel).andThen(ar -> {
-							contactCache.synchronous().invalidate(channelId);
+						RpcCall<Void> call = RpcCall.transferChannelOwnership(newOwner);
+						return sendRpcCall(channelId, call).compose(vvv -> {
+							Contact updatedChannel = channel.editChannel().setOwnerId(newOwner).build();
+							return context.onContext(repository.putContactLocally(updatedChannel)).andThen(ar -> {
+								contactCache.synchronous().invalidate(channelId);
+							});
 						});
 					});
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+				})));
 	}
 
 	@Override
@@ -1036,34 +1050,31 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 		final Signature.KeyPair keypair = sessionKeypair != null ? sessionKeypair : Signature.KeyPair.random();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			getOrCreateConversation(channelId).compose(conv -> {
-				if (!conv.isChannel())
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				getOrCreateConversation(channelId).compose(conv -> {
+					if (!conv.isChannel())
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				PhotonChannel channel = (PhotonChannel) conv.getContact();
-				if (!channel.getOwnerId().equals(getUserId()))
-					return Future.failedFuture(new InsufficientPermissionException("not owner"));
+					PhotonChannel channel = (PhotonChannel) conv.getContact();
+					if (!channel.getOwnerId().equals(getUserId()))
+						return context.failedFuture(new InsufficientPermissionException("not owner"));
 
-				final byte[] sessionKey;
-				try {
-					SessionContext sc = conv.getSessionContext();
-					sessionKey = sc.getTxCryptoContext().encrypt(keypair.privateKey().bytes());
-				} catch (CryptoException e) {
-					return Future.failedFuture(e);
-				}
+					final byte[] sessionKey;
+					try {
+						SessionContext sc = conv.getSessionContext();
+						sessionKey = sc.getTxCryptoContext().encrypt(keypair.privateKey().bytes());
+					} catch (CryptoException e) {
+						return context.failedFuture(e);
+					}
 
-				Id sessionId = Id.of(keypair.publicKey().bytes());
-				ChannelSessionKeyRotation params = new ChannelSessionKeyRotation(sessionId, sessionKey);
-				RpcCall<Void> call = RpcCall.rotateChannelSessionKey(params);
-				return sendRpcCall(channelId, call).compose(vv -> {
-					Contact updatedChannel = channel.edit().setSessionKey(sessionKey).build();
-					return repository.putContactLocally(updatedChannel);
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+					Id sessionId = Id.of(keypair.publicKey().bytes());
+					ChannelSessionKeyRotation params = new ChannelSessionKeyRotation(sessionId, sessionKey);
+					RpcCall<Void> call = RpcCall.rotateChannelSessionKey(params);
+					return sendRpcCall(channelId, call).compose(vv -> {
+						Contact updatedChannel = channel.edit().setSessionKey(sessionKey).build();
+						return context.onContext(repository.putContactLocally(updatedChannel));
+					});
+				})));
 	}
 
 	@Override
@@ -1071,38 +1082,35 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(channel, "channel");
 		runningCheck();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			channel(channel.getId()).compose(origin -> {
-				if (origin == null)
-					return Future.failedFuture(new ChannelNotExistsException(channel.getId().toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channel.getId()).compose(origin -> {
+					if (origin == null)
+						return context.failedFuture(new ChannelNotExistsException(channel.getId().toString()));
 
-				if (channel == origin)
-					return Future.failedFuture(new IllegalStateException("Channel info not changed"));
+					if (channel == origin)
+						return context.failedFuture(new IllegalStateException("Channel info not changed"));
 
-				if (!origin.getOwnerId().equals(getUserId()))
-					return Future.failedFuture(new InsufficientPermissionException("not owner"));
+					if (!origin.getOwnerId().equals(getUserId()))
+						return context.failedFuture(new InsufficientPermissionException("not owner"));
 
-				ObjectNode changes = Json.cborMapper().createObjectNode();
-				if (channel.getPermission() != origin.getPermission())
-					changes.put("p", channel.getPermission().value());
-				if (!Objects.equals(channel.getName(), origin.getName()))
-					changes.put("n", channel.getName().orElse(null));
-				if (!Objects.equals(channel.getNotice(), origin.getNotice()))
-					changes.put("nt", channel.getNotice().orElse(null));
-				if (channel.isAnnounce() != origin.isAnnounce())
-					changes.put("a", channel.isAnnounce());
-				if (channel.getUpdatedAt() != origin.getUpdatedAt())
-					changes.put("u", channel.getUpdatedAt());
+					ObjectNode changes = Json.cborMapper().createObjectNode();
+					if (channel.getPermission() != origin.getPermission())
+						changes.put("p", channel.getPermission().value());
+					if (!Objects.equals(channel.getName(), origin.getName()))
+						changes.put("n", channel.getName().orElse(null));
+					if (!Objects.equals(channel.getNotice(), origin.getNotice()))
+						changes.put("nt", channel.getNotice().orElse(null));
+					if (channel.isAnnounce() != origin.isAnnounce())
+						changes.put("a", channel.isAnnounce());
+					if (channel.getUpdatedAt() != origin.getUpdatedAt())
+						changes.put("u", channel.getUpdatedAt());
 
-				RpcCall<Void> call = RpcCall.updateChannelInfo(changes);
-				return sendRpcCall(channel.getId(), call).compose(vv -> {
-					contactCache.synchronous().invalidate(channel.getId());
-					return repository.putContactLocally(channel);
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+					RpcCall<Void> call = RpcCall.updateChannelInfo(changes);
+					return sendRpcCall(channel.getId(), call).compose(vv -> {
+						contactCache.synchronous().invalidate(channel.getId());
+						return context.onContext(repository.putContactLocally(channel));
+					});
+				})));
 	}
 
 	@Override
@@ -1116,30 +1124,27 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("Role " + role + " is not allowed");
 		runningCheck();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				return channel.tryLoadMembers().compose(na -> {
-					Optional<Channel.Member> om = channel.getMember(getUserId());
-					if (om.isEmpty())
-						return Future.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
-					Channel.Member member = om.get();
-					if (!member.isOwner() && !member.isModerator())
-						return Future.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
+					return channel.tryLoadMembers().compose(na -> {
+						Optional<Channel.Member> om = channel.getMember(getUserId());
+						if (om.isEmpty())
+							return context.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
+						Channel.Member member = om.get();
+						if (!member.isOwner() && !member.isModerator())
+							return context.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
 
-					ChannelMembersRole params = new ChannelMembersRole(List.copyOf(members), role);
-					RpcCall<List<Id>> call = RpcCall.updateChannelMembersRole(params);
-					return sendRpcCall(channelId, call).compose(ids -> {
-						channel.invalidateMembers();
-						return repository.updateChannelMembersRole(channelId, ids, role).<Void>mapEmpty();
+						ChannelMembersRole params = new ChannelMembersRole(List.copyOf(members), role);
+						RpcCall<List<Id>> call = RpcCall.updateChannelMembersRole(params);
+						return sendRpcCall(channelId, call).compose(ids -> {
+							channel.invalidateMembers();
+							return context.onContext(repository.updateChannelMembersRole(channelId, ids, role)).mapEmpty();
+						});
 					});
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+				})));
 	}
 
 	@Override
@@ -1150,33 +1155,30 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("No members specified");
 		runningCheck();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				return channel.tryLoadMembers().compose(na -> {
-					Optional<Channel.Member> om = channel.getMember(getUserId());
-					if (om.isEmpty())
-						return Future.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
-					Channel.Member member = om.get();
-					if (!member.isOwner() && !member.isModerator())
-						return Future.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
+					return channel.tryLoadMembers().compose(na -> {
+						Optional<Channel.Member> om = channel.getMember(getUserId());
+						if (om.isEmpty())
+							return context.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
+						Channel.Member member = om.get();
+						if (!member.isOwner() && !member.isModerator())
+							return context.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
 
-					RpcCall<List<Id>> call = RpcCall.banChannelMembers(members);
-					return sendRpcCall(channelId, call).compose(banned -> {
-						if (!banned.isEmpty()) {
-							channel.invalidateMembers();
-							return repository.updateChannelMembersRole(channelId, banned, Channel.Role.BANNED).<Void>mapEmpty();
-						} else {
-							return Future.succeededFuture();
-						}
+						RpcCall<List<Id>> call = RpcCall.banChannelMembers(members);
+						return sendRpcCall(channelId, call).compose(banned -> {
+							if (!banned.isEmpty()) {
+								channel.invalidateMembers();
+								return context.onContext(repository.updateChannelMembersRole(channelId, banned, Channel.Role.BANNED)).mapEmpty();
+							} else {
+								return context.succeededFuture();
+							}
+						});
 					});
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+				})));
 	}
 
 	@Override
@@ -1187,33 +1189,30 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("No members specified");
 		runningCheck();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				return channel.tryLoadMembers().compose(na -> {
-					Optional<Channel.Member> om = channel.getMember(getUserId());
-					if (om.isEmpty())
-						return Future.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
-					Channel.Member member = om.get();
-					if (!member.isOwner() && !member.isModerator())
-						return Future.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
+					return channel.tryLoadMembers().compose(na -> {
+						Optional<Channel.Member> om = channel.getMember(getUserId());
+						if (om.isEmpty())
+							return context.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
+						Channel.Member member = om.get();
+						if (!member.isOwner() && !member.isModerator())
+							return context.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
 
-					RpcCall<List<Id>> call = RpcCall.unbanChannelMembers(members);
-					return sendRpcCall(channelId, call).compose(unbanned -> {
-						if (!unbanned.isEmpty()) {
-							channel.invalidateMembers();
-							return repository.updateChannelMembersRole(channelId, unbanned, Channel.Role.MEMBER).<Void>mapEmpty();
-						} else {
-							return Future.succeededFuture();
-						}
+						RpcCall<List<Id>> call = RpcCall.unbanChannelMembers(members);
+						return sendRpcCall(channelId, call).compose(unbanned -> {
+							if (!unbanned.isEmpty()) {
+								channel.invalidateMembers();
+								return context.onContext(repository.updateChannelMembersRole(channelId, unbanned, Channel.Role.MEMBER)).mapEmpty();
+							} else {
+								return context.succeededFuture();
+							}
+						});
 					});
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+				})));
 	}
 
 	@Override
@@ -1224,43 +1223,40 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			throw new IllegalArgumentException("No members specified");
 		runningCheck();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
-			channel(channelId).compose(channel -> {
-				if (channel == null)
-					return Future.failedFuture(new ChannelNotExistsException(channelId.toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				channel(channelId).compose(channel -> {
+					if (channel == null)
+						return context.failedFuture(new ChannelNotExistsException(channelId.toString()));
 
-				return channel.tryLoadMembers().compose(na -> {
-					Optional<Channel.Member> om = channel.getMember(getUserId());
-					if (om.isEmpty())
-						return Future.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
-					Channel.Member member = om.get();
-					if (!member.isOwner() && !member.isModerator())
-						return Future.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
+					return channel.tryLoadMembers().compose(na -> {
+						Optional<Channel.Member> om = channel.getMember(getUserId());
+						if (om.isEmpty())
+							return context.failedFuture(new InsufficientPermissionException("Not a member of the channel"));
+						Channel.Member member = om.get();
+						if (!member.isOwner() && !member.isModerator())
+							return context.failedFuture(new InsufficientPermissionException("Not an owner or a moderator of the channel"));
 
-					RpcCall<List<Id>> call = RpcCall.removeChannelMembers(members);
-					return sendRpcCall(channelId, call).compose(removed -> {
-						if (!removed.isEmpty()) {
-							channel.invalidateMembers();
-							return repository.removeChannelMembers(channelId, removed).<Void>mapEmpty();
-						} else {
-							return Future.succeededFuture();
-						}
+						RpcCall<List<Id>> call = RpcCall.removeChannelMembers(members);
+						return sendRpcCall(channelId, call).compose(removed -> {
+							if (!removed.isEmpty()) {
+								channel.invalidateMembers();
+								return context.onContext(repository.removeChannelMembers(channelId, removed)).mapEmpty();
+							} else {
+								return context.succeededFuture();
+							}
+						});
 					});
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+				})));
 	}
 
 	@Override
 	public ContextualFuture<Optional<Contact>> getContact(Id contactId) {
 		Objects.requireNonNull(contactId, "contactId");
 		runningCheck();
-		return ContextualFuture.ofCaller(vertxContext, contactCache.get(contactId).compose(c -> {
+		return ContextualFuture.ofCaller(context.context(), contactCache.get(contactId).compose(c -> {
 			if (c instanceof PhotonChannel ch)
 				// TODO: should we call refreshChannel() here
-				return ContextualFuture.toVertxFuture(ch.loadMembers()).map(v -> Optional.of(ch));
+				return ch.tryLoadMembers().map(v -> Optional.of(ch));
 
 			return Future.succeededFuture(Optional.ofNullable(c));
 		}));
@@ -1281,7 +1277,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			// Return a **mutable** list
 			return new ArrayList<>(result.values());
 		});
-		return ContextualFuture.ofCaller(vertxContext, future);
+		return ContextualFuture.ofCaller(context.context(), future);
 	}
 
 	@Override
@@ -1289,43 +1285,40 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Objects.requireNonNull(contact, "contact");
 		runningCheck();
 
-		Promise<Contact> promise = promise();
-		runOnContext(v -> {
-			contact(contact.getId()).compose(origin -> {
-				if (origin == null)
-					return Future.failedFuture(new ContactNotExistsException(contact.getId().toString()));
+		return ContextualFuture.ofCaller(context.call(() ->
+				contact(contact.getId()).compose(origin -> {
+					if (origin == null)
+						return context.failedFuture(new ContactNotExistsException(contact.getId().toString()));
 
-				if (contact == origin)
-					return Future.failedFuture(new IllegalStateException("Contact not changed"));
+					if (contact == origin)
+						return context.failedFuture(new IllegalStateException("Contact not changed"));
 
-				if (contact.getRevision() < origin.getRevision())
-					return Future.failedFuture(new RevisionNotMonotonicException("Contact revision is outdate"));
+					if (contact.getRevision() < origin.getRevision())
+						return context.failedFuture(new RevisionNotMonotonicException("Contact revision is outdate"));
 
-				final PhotonContact updated;
-				if (contact instanceof PhotonContact pc) {
-					updated = pc;
-				} else {
-					updated = origin.edit()
-							.setRemark(contact.getRemark().orElse(null))
-							.setTags(contact.getTags().orElse(null))
-							.setMuted(contact.isMuted())
-							.setBlocked(contact.isBlocked())
-							.build();
-				}
+					final PhotonContact updated;
+					if (contact instanceof PhotonContact pc) {
+						updated = pc;
+					} else {
+						updated = origin.edit()
+								.setRemark(contact.getRemark().orElse(null))
+								.setTags(contact.getTags().orElse(null))
+								.setMuted(contact.isMuted())
+								.setBlocked(contact.isBlocked())
+								.build();
+					}
 
-				ContactMutation mutation = ContactMutation.update(contactsRevision, updated.toOpaque(selfContext));
-				RpcCall<Integer> call = RpcCall.contactMutate(mutation);
-				return sendRpcCall(homePeerId, call).compose(revision -> {
-					Contact updatedContact = ((ContactEditor) updated.edit()).setRevision(revision).build();
-					return repository.putContacts(revision, List.of(updatedContact)).map(vv -> {
-						advanceContactsRevision(revision);
-						contactCache.synchronous().invalidate(updated.getId());
-						return updatedContact;
+					ContactMutation mutation = ContactMutation.update(contactsRevision, updated.toOpaque(selfContext));
+					RpcCall<Integer> call = RpcCall.contactMutate(mutation);
+					return sendRpcCall(homePeerId, call).compose(revision -> {
+						Contact updatedContact = updated.edit().setRevision(revision).build();
+						return context.onContext(repository.putContacts(revision, List.of(updatedContact))).map(vv -> {
+							advanceContactsRevision(revision);
+							contactCache.synchronous().invalidate(updated.getId());
+							return updatedContact;
+						});
 					});
-				});
-			}).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+				})));
 	}
 
 	@Override
@@ -1336,39 +1329,31 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		runningCheck();
 
 		List<Id> ids = List.copyOf(contactIds);
-		Promise<Boolean> promise = promise();
-		runOnContext(v -> {
-			removeContactsInternal(ids).map(true).onComplete(promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+		return ContextualFuture.ofCaller(context.call(() -> removeContactsInternal(ids).map(true)));
 	}
 
 	private Future<Void> removeContactsInternal(List<Id> contactIds) {
 		ContactMutation mutation = ContactMutation.remove(contactsRevision, contactIds);
 		RpcCall<Integer> call = RpcCall.contactMutate(mutation);
-		return (Future<Void>) sendRpcCall(homePeerId, call).compose(revision ->
-				repository.removeContacts(revision, contactIds).<@Nullable Void>map(ignored -> {
-					advanceContactsRevision(revision);
-					return null;
-				}));
+		return sendRpcCall(homePeerId, call).compose(revision ->
+				context.onContext(repository.removeContacts(revision, contactIds))
+						.onSuccess(ignored -> advanceContactsRevision(revision))
+						.mapEmpty()
+				);
 	}
 
 	@Override
 	public ContextualFuture<Void> clearContacts() {
 		runningCheck();
 
-		Promise<Void> promise = promise();
-		runOnContext(v -> {
+		return ContextualFuture.ofCaller(context.call(() -> {
 			ContactMutation mutation = ContactMutation.clear(contactsRevision);
 			RpcCall<Integer> call = RpcCall.contactMutate(mutation);
-			sendRpcCall(homePeerId, call).compose(revision ->
-					repository.clearContacts(revision).<@Nullable Void>map(vv -> {
-						advanceContactsRevision(revision);
-						return null;
-					})
-			).onComplete((Promise<@Nullable Void>) promise);
-		});
-		return ContextualFuture.ofCaller(promise);
+			return sendRpcCall(homePeerId, call).compose(revision ->
+					context.onContext(repository.clearContacts(revision))
+							.onSuccess(ignored -> advanceContactsRevision(revision))
+			);
+		}));
 	}
 
 	private SessionContext sessionContextFactory(PhotonContact contact) {
@@ -1391,28 +1376,53 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		}
 	}
 
-	@Override
-	protected Future<Void> deploy() {
-		this.connected = false;
-		this.ready = false;
+	Future<Void> stopInternal() {
+		return context.call(() -> {
+			cancelPeriodicTimer();
+			cancelReconnectTimer();
+			cancelReadinessWatchdog();
+			this.connected = false;
+			this.ready = false;
 
-		return repository.initialize(vertx, vertxContext, this::sessionContextFactory)
-				.compose(v -> connect())
-				.onSuccess(v -> { periodicTimer = vertx.setPeriodic(CACHE_MAINTENANCE_INTERVAL_MS, this::periodicCheck); });
+			return disconnect().transform(ar -> {
+				failInflightMessages();
+				earlyAcknowledgements.clear();
+				earlyReceipts.synchronous().invalidateAll();
+				relicChannelCache.synchronous().invalidateAll();
+				selfContext.resetNonce();
+				return context.onContext(repository.close()).transform(closeAr -> {
+					if (ar.failed())
+						return context.failedFuture(ar.cause());
+					return closeAr.succeeded() ? context.succeededFuture() : context.failedFuture(closeAr.cause());
+				});
+			});
+		});
 	}
 
-	@Override
-	protected Future<Void> undeploy() {
-		if (periodicTimer >= 0) {
-			vertx.cancelTimer(periodicTimer);
-			periodicTimer = -1;
+	private void cancelPeriodicTimer() {
+		if (periodicTimer != NO_TIMER) {
+			context.cancelTimer(periodicTimer);
+			periodicTimer = NO_TIMER;
 		}
+	}
 
-		return disconnect().compose(v -> {
-			earlyAcknowledgements.clear();
-			earlyReceipts.synchronous().invalidateAll();
-			relicChannelCache.synchronous().invalidateAll();
-			return repository.close();
+	private void cancelReconnectTimer() {
+		if (reconnectTimer != NO_TIMER) {
+			context.cancelTimer(reconnectTimer);
+			reconnectTimer = NO_TIMER;
+		}
+	}
+
+	private void scheduleReconnect(int generation, long delaySeconds) {
+		cancelReconnectTimer();
+		if (!isCurrentRun(generation))
+			return;
+
+		long delayMs = Math.max(1L, delaySeconds * 1000L);
+		reconnectTimer = context.setTimer(delayMs, tid -> {
+			reconnectTimer = NO_TIMER;
+			if (isCurrentRun(generation))
+				connect(generation);
 		});
 	}
 
@@ -1426,7 +1436,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	private Future<PhotonConversation> getOrCreateConversation(Id id) {
 		return conversationCache.get(id).compose(conv -> {
 			if (conv != null)
-				return Future.<PhotonConversation>succeededFuture(conv);
+				return Future.succeededFuture(conv);
 			else
 				return contact(id).compose(contact -> {
 					if (contact == null)
@@ -1465,8 +1475,8 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 					ci.name(), ci.notice(), ci.announce(), channel.getRemark().orElse(null),
 					channel.getTags().orElse(null), channel.isMuted(),
 					channel.isBlocked(), ci.createdAt(), ci.updateAt(), channel.getRevision());
-			return repository.putContactLocally(updatedChannel).compose(vv ->
-					repository.refillChannelMembers(channelId, ci.members()).andThen(ar ->
+			return context.onContext(repository.putContactLocally(updatedChannel)).compose(vv ->
+					context.onContext(repository.refillChannelMembers(channelId, ci.members())).andThen(ar ->
 							contactCache.synchronous().invalidate(channelId)
 					)
 			);
@@ -1490,7 +1500,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				// Stage 2: request sent successfully - await the response future. If the call
 				// later fails (timeout or RPC error), drop the pending call. The success path
 				// removes it when the matching response arrives (see onResponse).
-				.compose(packetId -> (Future<R>) call.getFuture()
+				.compose(packetId -> (Future<R>) context.onContext(call.getFuture())
 						.onFailure(e -> inflightRpcCalls.remove(call.getId())));
 	}
 
@@ -1500,19 +1510,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		msg.setConversationId(msg.getRecipient());
 		msg.setFrom(getUserId());
 
-		Promise<Message> promise = promise();
-		Context vertxContext = Objects.requireNonNull(this.vertxContext, "vertxContext");
-		vertxContext.runOnContext(v ->
-				repository.putMessage(msg).compose(vv -> sendMessageInternal(msg))
-						.compose(packetId -> msg.getFuture())
-						.compose(vv -> repository.updateMessageSentTime(msg))
-						.compose(vv -> getOrCreateConversation(msg.getRecipient()).map(conv -> {
-							conv.update(msg);
-							return msg;
-						})).onComplete(promise)
-		);
-
-		return promise.future();
+		return context.call(() -> context.onContext(repository.putMessage(msg))
+				.compose(vv -> sendMessageInternal(msg))
+				.compose(packetId -> context.onContext(msg.getFuture()))
+				.compose(vv -> context.onContext(repository.updateMessageSentTime(msg)))
+				.compose(vv -> getOrCreateConversation(msg.getRecipient()).map(conv -> {
+					conv.update(msg);
+					return msg;
+				})));
 	}
 
 	private Future<Integer> sendMessageInternal(PhotonMessage<?> message) {
@@ -1527,14 +1532,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			// encrypt the whole message for transmission
 			byte[] mqttPayload = serviceContext.encrypt(encrypted.serialize());
 			Buffer buffer = Buffer.buffer(mqttPayload);
-			message.prepareForSending();
+			message.prepareForSending(context);
 			// The transport can drop between the caller's send() and here (a reconnect is in
 			// progress). Publishing on a disconnected MqttClient dereferences a null socket and
 			// throws a low-level NullPointerException; fail with a typed, retryable error instead so
 			// callers can surface a clean "not connected" message and retry once reconnected.
 			MqttClient mqttClient = this.mqttClient;
 			if (mqttClient == null || !mqttClient.isConnected())
-				return Future.<Integer>failedFuture(new NotConnectedException("Not connected to the messaging service"));
+				return Future.failedFuture(new NotConnectedException("Not connected to the messaging service"));
 			// Workaround for a Vert.x MQTT design issue: when the internal connection is unavailable,
 			// MqttClient.publish() should return a failed future, but instead it dereferences a null
 			// NetSocketInternal and throws a NullPointerException. isConnected() can also still report
@@ -1548,7 +1553,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			} catch (Exception e) {
 				return Future.failedFuture(new NotConnectedException("Not connected to the messaging service"));
 			}
-			return published.andThen(ar -> {
+			return context.onContext(published).andThen(ar -> {
 				if (ar.succeeded()) {
 					int packetId = ar.result();
 					log.debug("Sending message {} to {}, packetId {} ...", message.getId(), message.getRecipient(), packetId);
@@ -1721,14 +1726,17 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		};
 	}
 
-	private Future<Void> resolvePeer() {
+	private Future<Void> resolvePeer(int generation) {
 		if (config.getServiceEndpoint() == null) {
 			Node node = Objects.requireNonNull(this.node, "INTERNAL ERROR: inconsistent state - node not initialized");
 			log.info("Looking up service peer {} ...", config.getServicePeerId());
-			return ContextualFuture.toVertxFuture(node.findPeer(config.getServicePeerId())).compose(p -> {
+			return context.toFuture(node.findPeer(config.getServicePeerId())).compose(p -> {
+				if (!isCurrentRun(generation))
+					return context.succeededFuture();
+
 				if (p.isEmpty()) {
 					log.error("Service peer not found {}", config.getServicePeerId());
-					return Future.failedFuture("Service peer not found: " + config.getServicePeerId());
+					return context.failedFuture("Service peer not found: " + config.getServicePeerId());
 				}
 
 				PeerInfo peer = p.get();
@@ -1737,15 +1745,15 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 						uri.getPort() <= 0 || uri.getPort() > 65535 ||
 						(!uri.getScheme().equals("mqtt") && !uri.getScheme().equals("mqtts"))) {
 					log.error("Service peer endpoint {} is invalid", peer.getEndpoint());
-					return Future.failedFuture("Service peer endpoint is invalid: " + peer.getEndpoint());
+					return context.failedFuture("Service peer endpoint is invalid: " + peer.getEndpoint());
 				}
 
 				serviceEndpoint = uri;
-				return Future.succeededFuture();
+				return context.succeededFuture();
 			});
 		} else {
 			serviceEndpoint = config.getServiceEndpoint();
-			return Future.succeededFuture();
+			return context.succeededFuture();
 		}
 	}
 
@@ -1770,115 +1778,146 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			return 600; // 10 minutes retry interval
 	}
 
-	private Future<Void> connect() {
-		if (!running.get())
-			return Future.succeededFuture();
+	private Future<Void> connect(int generation) {
+		if (!isCurrentRun(generation))
+			return context.succeededFuture();
 
 		log.info("Connecting ...");
 		listeners.onConnecting();
 
-		return resolvePeer().compose(v -> repository.getContactsRevision()).compose(revision -> {
-			log.info("Current client contacts revision: {}", revision);
+		return resolvePeer(generation).compose(v -> {
+			if (!isCurrentRun(generation))
+				return context.succeededFuture();
 
-			contactsRevision = revision;
-			contactSyncGeneration++;
-			contactSyncChain = Future.succeededFuture();
+			return context.onContext(repository.getContactsRevision()).compose(revision -> {
+				if (!isCurrentRun(generation))
+					return context.succeededFuture();
 
-			MqttClientOptions options = new MqttClientOptions()
-					.setAutoGeneratedClientId(false)
-					.setClientId(getDeviceId().toBase58String())
-					.setUsername(getUserId().toBase58String())
-					.setPassword(getPassword() + "?contactsRevision=" + revision)
-					// Sized to carry a one-minute inline voice note (~120-150 KB Opus/Ogg) in a single
-					// message, with headroom for the envelope. This bounds what a client will both send
-					// and receive, so every client must share this cap; a smaller-cap receiver would
-					// drop a larger inbound publish. Still well under the service max message size (2 MB).
-					.setMaxMessageSize(256 * 1024)
-					.setReceiveBufferSize(264 * 1024)
-					// Keep the link warm well inside the broker's keep-alive grace (1.5x the interval).
-					// The connection was being dropped ~90s after connect (== 1.5 x 60s) whenever it went
-					// idle, i.e. the broker timed us out before a PINGREQ was due; a shorter interval with
-					// auto-ping explicitly enabled keeps an otherwise-idle session alive.
-					.setKeepAliveInterval(30)
-					.setAutoKeepAlive(true)
-					// Bound the wait for a publish acknowledgement. Vert.x leaves this disabled by
-					// default, which means a QoS-1 publish whose PUBACK never arrives would leave the
-					// send pending forever. A dropped connection is already handled (onClose fails the
-					// in-flight messages); this covers the case with no close to react to - a link that
-					// stalls with the socket still open, which a mobile TCP stack can take minutes to
-					// notice and which no PINGRESP timeout catches either.
-					.setAckTimeout(ACK_TIMEOUT)
-					.setHostnameVerificationAlgorithm("")
-					.setCleanSession(false);
+				log.info("Current client contacts revision: {}", revision);
 
-			URI serviceEndpoint = Objects.requireNonNull(this.serviceEndpoint, "INTERNAL ERROR: inconsistent state - serviceEndpoint not initialized");
-			if (Objects.equals("mqtts", serviceEndpoint.getScheme())) {
-				options.setSsl(true)
-						.setEnabledSecureTransportProtocols(Set.of("TLSv1.2", "TLSv1.3"))
-						.setTrustOptions(TrustOptions.wrap(new HybridTrustManager(homePeerId.toString(), homePeerId.bytesUnsafe())));
-			}
+				contactsRevision = revision;
+				contactSyncGeneration++;
+				contactSyncChain = context.succeededFuture();
 
-			MqttClient client = MqttClient.create(vertx, options);
-			client.closeHandler((v) -> onClose())
-					.subscribeCompletionHandler(this::onSubscribeCompletion)
-					.publishHandler(this::onPublish)
-					.publishCompletionHandler(this::onPublishCompletion)
-					.publishCompletionExpirationHandler(this::onPublishCompletionExpiration)
-					.publishCompletionUnknownPacketIdHandler(this::onPublishCompletionUnknownPacketId)
-					.unsubscribeCompletionHandler(this::onUnsubscribeCompletion)
-					.exceptionHandler((e) -> log.error("Messaging client error", e));
+				MqttClientOptions options = new MqttClientOptions()
+						.setAutoGeneratedClientId(false)
+						.setClientId(getDeviceId().toBase58String())
+						.setUsername(getUserId().toBase58String())
+						.setPassword(getPassword() + "?contactsRevision=" + revision)
+						// Sized to carry a one-minute inline voice note (~120-150 KB Opus/Ogg) in a single
+						// message, with headroom for the envelope. This bounds what a client will both send
+						// and receive, so every client must share this cap; a smaller-cap receiver would
+						// drop a larger inbound publish. Still well under the service max message size (2 MB).
+						.setMaxMessageSize(256 * 1024)
+						.setReceiveBufferSize(264 * 1024)
+						// Keep the link warm well inside the broker's keep-alive grace (1.5x the interval).
+						// The connection was being dropped ~90s after connect (== 1.5 x 60s) whenever it went
+						// idle, i.e. the broker timed us out before a PINGREQ was due; a shorter interval with
+						// auto-ping explicitly enabled keeps an otherwise-idle session alive.
+						.setKeepAliveInterval(30)
+						.setAutoKeepAlive(true)
+						// Bound the wait for a publish acknowledgement. Vert.x leaves this disabled by
+						// default, which means a QoS-1 publish whose PUBACK never arrives would leave the
+						// send pending forever. A dropped connection is already handled (onClose fails the
+						// in-flight messages); this covers the case with no close to react to - a link that
+						// stalls with the socket still open, which a mobile TCP stack can take minutes to
+						// notice and which no PINGRESP timeout catches either.
+						.setAckTimeout(ACK_TIMEOUT)
+						.setHostnameVerificationAlgorithm("")
+						.setCleanSession(false);
 
-			return client.connect(serviceEndpoint.getPort(), serviceEndpoint.getHost()).compose(ack -> {
-				log.info("Connected to the messaging server {} @ {}", homePeerId, serviceEndpoint);
-				// Start the readiness watchdog now that the connection is established: the whole
-				// subscription-setup + contact-sync exchange must complete within the window, else the
-				// channel is half-open and we reconnect (see armReadinessWatchdog).
-				armReadinessWatchdog(client);
-				Map<String, Integer> topics = Map.of(
-						Topic.USER_INBOX.toString(), MqttQoS.AT_LEAST_ONCE.value(),
-						Topic.USER_OUTBOX.toString(), MqttQoS.AT_LEAST_ONCE.value(),
-						Topic.DEVICE_INBOX.toString(), MqttQoS.AT_LEAST_ONCE.value());
-				return client.subscribe(topics).compose(pid -> {
-					log.info("Subscribing the messages...");
-					this.failures = 0;
-					this.mqttClient = client;
-					return Future.succeededFuture();
-				}, error -> {
-					this.failures++;
-					// This branch already drives its own reconnect, so drop the readiness watchdog armed
-					// at CONNACK to avoid a second, racing reconnect.
-					cancelReadinessWatchdog();
-
-					if (running.get()) {
-						long delay = getRetryInterval();
-						log.warn("Failed to subscribe to the messaging server {} @ {}, will retry in {} seconds...",
-								homePeerId, serviceEndpoint, delay);
-						vertx.setTimer(delay * 1000L, (tid) -> connect());
-					} else {
-						log.warn("Failed to subscribe to the messaging server {} @ {}", homePeerId, serviceEndpoint);
-					}
-
-					return Future.succeededFuture();
-				});
-			}, error -> {
-				// A rejected CONNACK fails the connect() future (Vert.x MqttClientImpl.handleConnack).
-				// For unrecoverable rejections, fail terminally and skip the retry loop.
-				Optional<Future<Void>> terminal = terminalConnectionFailure(error);
-				if (terminal.isPresent())
-					return terminal.get();
-
-				this.failures++;
-
-				if (running.get()) {
-					long delay = getRetryInterval();
-					log.warn("Failed to connect to the messaging server {} @ {}, will retry in {} seconds...",
-							homePeerId, serviceEndpoint, delay);
-					vertx.setTimer(delay * 1000L, (tid) -> connect());
-				} else {
-					log.warn("Failed to connect to the messaging server {} @ {}", homePeerId, serviceEndpoint);
+				URI serviceEndpoint = Objects.requireNonNull(this.serviceEndpoint, "INTERNAL ERROR: inconsistent state - serviceEndpoint not initialized");
+				if (Objects.equals("mqtts", serviceEndpoint.getScheme())) {
+					options.setSsl(true)
+							.setEnabledSecureTransportProtocols(Set.of("TLSv1.2", "TLSv1.3"))
+							.setTrustOptions(TrustOptions.wrap(new HybridTrustManager(homePeerId.toString(), homePeerId.bytesUnsafe())));
 				}
 
-				return Future.succeededFuture();
+				MqttClient client = MqttClient.create(context.vertx(), options);
+				this.connectingClient = client;
+				client.closeHandler((v2) -> onClose(generation, client))
+						.subscribeCompletionHandler(m -> onSubscribeCompletion(generation, m))
+						.publishHandler(this::onPublish)
+						.publishCompletionHandler(this::onPublishCompletion)
+						.publishCompletionExpirationHandler(this::onPublishCompletionExpiration)
+						.publishCompletionUnknownPacketIdHandler(this::onPublishCompletionUnknownPacketId)
+						.unsubscribeCompletionHandler(this::onUnsubscribeCompletion)
+						.exceptionHandler((e) -> log.error("Messaging client error", e));
+
+				return context.onContext(client.connect(serviceEndpoint.getPort(), serviceEndpoint.getHost())).compose(ack -> {
+					if (!isCurrentRun(generation)) {
+						if (this.connectingClient == client)
+							this.connectingClient = null;
+						client.closeHandler(null);
+						return client.isConnected() ? context.onContext(client.disconnect()).otherwiseEmpty() : context.succeededFuture();
+					}
+
+					log.info("Connected to the messaging server {} @ {}", homePeerId, serviceEndpoint);
+					// Start the readiness watchdog now that the connection is established: the whole
+					// subscription-setup + contact-sync exchange must complete within the window, else the
+					// channel is half-open and we reconnect (see armReadinessWatchdog).
+					armReadinessWatchdog(generation, client);
+					Map<String, Integer> topics = Map.of(
+							Topic.USER_INBOX.toString(), MqttQoS.AT_LEAST_ONCE.value(),
+							Topic.USER_OUTBOX.toString(), MqttQoS.AT_LEAST_ONCE.value(),
+							Topic.DEVICE_INBOX.toString(), MqttQoS.AT_LEAST_ONCE.value());
+					return context.onContext(client.subscribe(topics)).compose(pid -> {
+						if (this.connectingClient == client)
+							this.connectingClient = null;
+						if (!isCurrentRun(generation)) {
+							cancelReadinessWatchdog();
+							client.closeHandler(null);
+							return client.isConnected() ? context.onContext(client.disconnect()).otherwiseEmpty() : context.succeededFuture();
+						}
+
+						log.info("Subscribing the messages...");
+						this.failures = 0;
+						this.mqttClient = client;
+						return context.succeededFuture();
+					}, error -> {
+						if (this.connectingClient == client)
+							this.connectingClient = null;
+						// This branch already drives its own reconnect, so drop the readiness watchdog armed
+						// at CONNACK to avoid a second, racing reconnect.
+						cancelReadinessWatchdog();
+
+						if (isCurrentRun(generation)) {
+							this.failures++;
+							long delay = getRetryInterval();
+							log.warn("Failed to subscribe to the messaging server {} @ {}, will retry in {} seconds...",
+									homePeerId, serviceEndpoint, delay);
+							scheduleReconnect(generation, delay);
+						} else {
+							log.warn("Failed to subscribe to the messaging server {} @ {}", homePeerId, serviceEndpoint);
+						}
+
+						return context.succeededFuture();
+					});
+				}, error -> {
+					if (this.connectingClient == client)
+						this.connectingClient = null;
+					if (!isCurrentRun(generation))
+						return context.succeededFuture();
+
+					// A rejected CONNACK fails the connect() future (Vert.x MqttClientImpl.handleConnack).
+					// For unrecoverable rejections, fail terminally and skip the retry loop.
+					Optional<Future<Void>> terminal = terminalConnectionFailure(error);
+					if (terminal.isPresent())
+						return terminal.get();
+
+					this.failures++;
+
+					if (isCurrentRun(generation)) {
+						long delay = getRetryInterval();
+						log.warn("Failed to connect to the messaging server {} @ {}, will retry in {} seconds...",
+								homePeerId, serviceEndpoint, delay);
+						scheduleReconnect(generation, delay);
+					} else {
+						log.warn("Failed to connect to the messaging server {} @ {}", homePeerId, serviceEndpoint);
+					}
+
+					return context.succeededFuture();
+				});
 			});
 		});
 	}
@@ -1926,10 +1965,23 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	}
 
 	private Future<Void> disconnect() {
-		if (mqttClient == null || !mqttClient.isConnected())
-			return Future.succeededFuture();
+		MqttClient client = this.mqttClient;
+		MqttClient connecting = this.connectingClient;
+		this.mqttClient = null;
+		this.connectingClient = null;
 
-		return mqttClient.disconnect();
+		Future<Void> active = (client != null && client.isConnected())
+				? context.onContext(client.disconnect())
+				: context.succeededFuture();
+
+		if (connecting != null && connecting != client && connecting.isConnected()) {
+			connecting.closeHandler(null);
+			Future<Void> pending = context.onContext(connecting.disconnect()).otherwiseEmpty();
+			return active.transform(ar -> pending.transform(ignored ->
+					ar.succeeded() ? context.succeededFuture() : context.failedFuture(ar.cause())));
+		}
+
+		return active;
 	}
 
 	// Arm the readiness watchdog as soon as the MQTT connection is established (CONNACK), NOT on the
@@ -1939,11 +1991,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	// a reconnect on [client] (its close handler -> onClose() schedules a fresh reconnect, on which the
 	// service re-runs the subscription setup and re-pushes contact-sync). Arming with the connection's
 	// own client makes recovery work even if the SUBACK never lands and [mqttClient] was never set.
-	private void armReadinessWatchdog(MqttClient client) {
+	private void armReadinessWatchdog(int generation, MqttClient client) {
 		cancelReadinessWatchdog();
-		readinessWatchdogTimer = vertx.setTimer(READINESS_WATCHDOG_TIMEOUT_MS, tid -> {
-			readinessWatchdogTimer = -1;
-			if (!running.get() || ready)
+		readinessWatchdogTimer = context.setTimer(READINESS_WATCHDOG_TIMEOUT_MS, tid -> {
+			readinessWatchdogTimer = NO_TIMER;
+			if (!isCurrentRun(generation) || ready)
 				return;
 
 			log.warn("Connected to {} but the startup contact sync did not arrive within {} ms; the "
@@ -1955,13 +2007,18 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	}
 
 	private void cancelReadinessWatchdog() {
-		if (readinessWatchdogTimer != -1) {
-			vertx.cancelTimer(readinessWatchdogTimer);
-			readinessWatchdogTimer = -1;
+		if (readinessWatchdogTimer != NO_TIMER) {
+			context.cancelTimer(readinessWatchdogTimer);
+			readinessWatchdogTimer = NO_TIMER;
 		}
 	}
 
-	private void onClose() {
+	private void onClose(int generation, MqttClient client) {
+		if (generation != runGeneration || (this.mqttClient != null && this.mqttClient != client))
+			return;
+		if (this.mqttClient == client)
+			this.mqttClient = null;
+
 		log.debug("Disconnected from the messaging server {} @ {}", homePeerId, serviceEndpoint);
 
 		this.connected = false;
@@ -1971,17 +2028,20 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 		listeners.onDisconnected();
 
-		if (!running.get()) {
+		if (!isCurrentRun(generation)) {
 			log.info("Disconnected");
 		} else {
 			this.failures++;
 			int delay = getRetryInterval();
 			log.warn("Connection lost, will try to reconnect in {} seconds...", delay);
-			vertx.setTimer(delay * 1000L, (tid) -> connect());
+			scheduleReconnect(generation, delay);
 		}
 	}
 
-	private void onSubscribeCompletion(MqttSubAckMessage m) {
+	private void onSubscribeCompletion(int generation, MqttSubAckMessage m) {
+		if (!isCurrentRun(generation))
+			return;
+
 		List<Integer> grantedQoSLevels = m.grantedQoSLevels();
 		log.debug("Subscription complete:\n\t{} - {}\n\t{} - {}\n\t{} - {}",
 				Topic.USER_INBOX, grantedQoSLevels.get(0),
@@ -2132,7 +2192,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		if (type == Message.Type.CONTENT_MESSAGE) {
 			MessageContent content = MessageContent.parse(message.getPayload());
 			PhotonMessage<MessageContent> contentMessage = message.dup(content);
-			return repository.putMessage(contentMessage).andThen(rar -> {
+			return context.onContext(repository.putMessage(contentMessage)).andThen(rar -> {
 				if (rar.failed())
 					log.error("Failed to save the message {} to repository", contentMessage.getId(), rar.cause());
 
@@ -2186,7 +2246,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 					// A store removal can finish before its sync continuation installs the relic. Finish the
 					// already queued contact syncs before deciding whether this notification needs live state.
-					return ContextualFuture.onCaller(contactSyncChain).map(v -> {
+					return context.onContext(contactSyncChain).map(v -> {
 						RelicChannel relic = relicChannelCache.synchronous().getIfPresent(from);
 						if (relic != null && relic.notificationId == null) {
 							relic.notificationId = notif.getId();
@@ -2234,7 +2294,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				} else {
 					log.trace("Message {} sent to {} from the other device", msg.getId(), msg.getRecipient());
 					// Store futures may complete elsewhere; cache access stays on the client context.
-					yield ContextualFuture.onCaller(repository.putMessage(msg))
+					yield context.onContext(repository.putMessage(msg))
 							.andThen(ar -> listeners.onSent(msg))
 							.compose(v -> applyCachedDeliveryReceipt(msg.getId()));
 				}
@@ -2255,12 +2315,12 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 						// device; the week to expiry counts from the moment it was sent.
 						PhotonFriendRequest fr = PhotonFriendRequest.received(message.getRecipient(), getUserId(), hello,
 								handshake.getTimestamp(), System.currentTimeMillis());
-						yield repository.putFriendRequest(fr);
+						yield context.onContext(repository.putFriendRequest(fr));
 					}
 
 					case FRIEND_REQUEST_ACCEPT -> {
 						log.trace("Accept friend request accepted from {}", message.getRecipient());
-						yield repository.getFriendRequest(message.getRecipient()).compose(fr -> {
+						yield context.onContext(repository.getFriendRequest(message.getRecipient())).compose(fr -> {
 							// Trying to update the existing friend request status.
 							// **DO NOT** add the contact here; the accepting device is responsible for adding
 							// the new contact and broadcasting the change via a CONTACT_MUTATE notification.
@@ -2271,7 +2331,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 							PhotonFriendRequest request = (PhotonFriendRequest) fr;
 							request.accept(PhotonFriendRequest.notInTheFuture(handshake.getTimestamp(), System.currentTimeMillis()));
-							return repository.putFriendRequest(request);
+							return context.onContext(repository.putFriendRequest(request));
 						});
 					}
 				};
@@ -2309,7 +2369,6 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 		log.trace("Received RPC response {}", response);
 
-		@SuppressWarnings("unchecked")
 		final RpcCall<?> call = inflightRpcCalls.remove(response.getId());
 		if (call == null) {
 			log.warn("Received a RPC response but no matching call found, ignored");
@@ -2356,7 +2415,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 					// time in the future, which would stretch it out.
 					PhotonFriendRequest fr = PhotonFriendRequest.received(from, from, hello,
 							handshake.getTimestamp(), System.currentTimeMillis());
-					return repository.putFriendRequest(fr).andThen(ar -> {
+					return context.onContext(repository.putFriendRequest(fr)).andThen(ar -> {
 						listeners.onFriendRequest(from, hello);
 					});
 				});
@@ -2364,7 +2423,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 			case FRIEND_REQUEST_ACCEPT -> {
 				log.trace("Received a friend request accept from {}", from);
-				yield repository.getFriendRequest(from).compose(fr -> {
+				yield context.onContext(repository.getFriendRequest(from)).compose(fr -> {
 					if (fr == null || !fr.isOutgoing()) {
 						log.warn("Received a friend request accept without matched request from: {}, ignored", from);
 						return Future.succeededFuture();
@@ -2409,17 +2468,17 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 							// Another device of this user got here first and the new friend has already
 							// been synced to this one; only the request record is left to update.
 							log.trace("{} is already a friend, only updating the friend request", from);
-							return repository.putFriendRequest(request);
+							return context.onContext(repository.putFriendRequest(request));
 						}
 
-						return repository.putFriendRequest(request).andThen(rar -> {
+						return context.onContext(repository.putFriendRequest(request)).andThen(rar -> {
 							if (rar.failed())
 								log.error("Failed to update the friend request status", rar.cause());
 
 							byte[] sk = selfContext.encrypt(sessionKey);
 							Friend friend = new Friend(from, sk, null);
 							log.trace("Saving friend {} locally first...", from);
-							repository.putContactLocally(friend).andThen(ar -> {
+							context.onContext(repository.putContactLocally(friend)).andThen(ar -> {
 								// All user devices receive the 'accept' notification.
 								// Since we are lacking a leader-election mechanism between devices, all devices attempt
 								// to add the new contact upon receiving the 'accept' notification.
@@ -2446,18 +2505,18 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		Id messageId = receipt.getMessageId();
 		// Register before the lookup: an outbox write can finish while that lookup is pending.
 		earlyReceipts.synchronous().asMap().compute(messageId, (id, previous) -> receipt);
-		return ContextualFuture.onCaller(repository.messageExists(messageId))
-				.compose(exists -> exists ? applyCachedDeliveryReceipt(messageId) : Future.succeededFuture());
+		return context.onContext(repository.messageExists(messageId))
+				.compose(exists -> exists ? applyCachedDeliveryReceipt(messageId) : context.succeededFuture());
 	}
 
 	Future<Void> applyCachedDeliveryReceipt(Id messageId) {
 		MessageDeliveryReceipt receipt = earlyReceipts.synchronous().getIfPresent(messageId);
 		if (receipt == null)
-			return Future.succeededFuture();
+			return context.succeededFuture();
 
 		// Both paths run on the client context; take the entry before starting the asynchronous update.
 		earlyReceipts.synchronous().invalidate(messageId);
-		return ContextualFuture.onCaller(repository.updateMessageDeliveryStatus(messageId, receipt.getStatus(), receipt.getReason(), receipt.getTimestamp()))
+		return context.onContext(repository.updateMessageDeliveryStatus(messageId, receipt.getStatus(), receipt.getReason(), receipt.getTimestamp()))
 				.andThen(ar -> {
 					if (ar.succeeded() && ar.result() != null) {
 						PhotonConversation conversation = conversationCache.synchronous().getIfPresent(ar.result());
@@ -2517,14 +2576,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				yield channel(channel.getId()).compose(existing -> {
 					if (existing != null) {
 						log.trace("Channel already exists(synced as contact), skip save channel");
-						return Future.succeededFuture();
+						return context.succeededFuture();
 					}
-					return repository.putContactLocally(channel);
+					return context.onContext(repository.putContactLocally(channel));
 				}).compose(v -> {
 					if (!ci.members().isEmpty())
-						return repository.putChannelMembers(channel.getId(), ci.members());
+						return context.onContext(repository.putChannelMembers(channel.getId(), ci.members()));
 					else
-						return Future.succeededFuture();
+						return context.succeededFuture();
 				}).andThen(ar -> {
 					if (ar.failed())
 						log.error("Failed to save channel {} to repository", ci.channelId(), ar.cause());
@@ -2566,7 +2625,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		return switch (notif.getEvent()) {
 			case CHANNEL_DELETE -> {
 				log.trace("Channel {} deleted", channel.getId());
-				yield repository.removeContactLocally(channel.getId()).compose(removed -> {
+				yield context.onContext(repository.removeContactLocally(channel.getId())).compose(removed -> {
 					contactCache.synchronous().invalidate(channel.getId());
 					return removeContactsInternal(List.of(channel.getId())).andThen(sar -> {
 						if (sar.succeeded())
@@ -2588,18 +2647,18 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 						// optimistic insert. The server will later broadcast a CONTACT_MUTATE notification
 						// triggered by the device that initiated the original CHANNEL_CREATE request,
 						// which will perform the formal, synchronized update of the contact list and revision state.
-						return repository.putContactLocally(channel);
+						return context.onContext(repository.putContactLocally(channel));
 					} else {
 						// ready synced the channel contact
-						return Future.succeededFuture();
+						return context.succeededFuture();
 					}
 				}).compose(v -> {
 					// put the channel members to the local database
 					ChannelInfo ci = notif.getBody();
 					if (!ci.members().isEmpty())
-						return repository.putChannelMembers(channel.getId(), ci.members());
+						return context.onContext(repository.putChannelMembers(channel.getId(), ci.members()));
 					else
-						return Future.succeededFuture();
+						return context.succeededFuture();
 				}).andThen(ar -> {
 					listeners.onJoinedChannel(channel);
 				});
@@ -2609,10 +2668,10 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				log.trace("Channel {} left", channel.getId());
 				if (channel.isRelic()) {
 					listeners.onLeftChannel(channel);
-					yield Future.succeededFuture();
+					yield context.succeededFuture();
 				}
 
-				yield ContextualFuture.onCaller(repository.removeContactLocally(channel.getId())).andThen(ar -> {
+				yield context.onContext(repository.removeContactLocally(channel.getId())).andThen(ar -> {
 					retainRelicChannel(channel, notif.getId());
 					contactCache.synchronous().invalidate(channel.getId());
 
@@ -2634,12 +2693,12 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 						log.warn("Looks like channel {} is outdated, try to refresh", channel.getId());
 						future = refreshChannel(channel);
 					} else {
-						future = repository.updateChannelOwnership(channel.getId(), channel.getOwnerId(), newOwnerId).compose(vv -> {
+						future = context.onContext(repository.updateChannelOwnership(channel.getId(), channel.getOwnerId(), newOwnerId)).compose(vv -> {
 							PhotonChannel updatedChannel = channel.editChannel().setOwnerId(newOwnerId).build();
 							repository.putContactLocally(updatedChannel);
 							updatedChannel.invalidateMembers();
 							contactCache.synchronous().invalidate(channel.getId());
-							return Future.succeededFuture();
+							return context.succeededFuture();
 						}, error -> {
 							log.warn("Update channel ownership failed, looks like channel {} is outdated, try to refresh", channel.getId());
 							return refreshChannel(channel);
@@ -2655,7 +2714,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				log.trace("Channel {} session key rotated", channel.getId());
 				byte[] sessionKey = notif.getBody();
 				PhotonContact updatedChannel = channel.edit().setSessionKey(sessionKey).build();
-				yield repository.putContactLocally(updatedChannel).andThen(ar -> {
+				yield context.onContext(repository.putContactLocally(updatedChannel)).andThen(ar -> {
 					contactCache.synchronous().invalidate(channel.getId());
 					listeners.onChannelSessionKeyRotated(channel);
 				});
@@ -2664,7 +2723,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case CHANNEL_INFO_UPDATE -> {
 				log.trace("Channel {} info updated: {}", channel.getId(), notif.getBody());
 				PhotonChannel updatedChannel = channel.editChannel().patch(notif.getBody()).build();
-				yield repository.putContactLocally(updatedChannel).andThen(ar -> {
+				yield context.onContext(repository.putContactLocally(updatedChannel)).andThen(ar -> {
 					contactCache.synchronous().invalidate(channel.getId());
 					listeners.onChannelUpdated(updatedChannel);
 				});
@@ -2673,9 +2732,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case CHANNEL_MEMBERS_ROLE_UPDATE -> {
 				ChannelMembersRole content = notif.getBody();
 				log.trace("Channel {} members role updated: {} - {}", channel.getId(), content.role(), content.memberIds());
-				yield repository.updateChannelMembersRole(channel.getId(), content.memberIds(), content.role()).andThen(ar -> {
+				yield context.onContext(repository.updateChannelMembersRole(channel.getId(), content.memberIds(), content.role())).andThen(ar -> {
 					channel.invalidateMembers();
-					repository.getChannelMembers(channel.getId(), content.memberIds()).onSuccess(members -> {
+					context.onContext(repository.getChannelMembers(channel.getId(), content.memberIds())).onSuccess(members -> {
 						listeners.onChannelMembersRoleChanged(channel, members, content.role());
 					});
 				}).mapEmpty();
@@ -2684,9 +2743,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case CHANNEL_MEMBERS_BAN -> {
 				List<Id> memberIds = notif.getBody();
 				log.trace("Channel {} members banned: {}", channel.getId(), memberIds);
-				yield repository.updateChannelMembersRole(channel.getId(), memberIds, Channel.Role.BANNED).andThen(ar -> {
+				yield context.onContext(repository.updateChannelMembersRole(channel.getId(), memberIds, Channel.Role.BANNED)).andThen(ar -> {
 					channel.invalidateMembers();
-					repository.getChannelMembers(channel.getId(), memberIds).onSuccess(members -> {
+					context.onContext(repository.getChannelMembers(channel.getId(), memberIds)).onSuccess(members -> {
 						listeners.onChannelMembersBanned(channel, members);
 					});
 				}).mapEmpty();
@@ -2695,9 +2754,9 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case CHANNEL_MEMBERS_UNBAN -> {
 				List<Id> memberIds = notif.getBody();
 				log.trace("Channel {} members unbanned: {}", channel.getId(), memberIds);
-				yield repository.updateChannelMembersRole(channel.getId(), memberIds, Channel.Role.MEMBER).andThen(ar -> {
+				yield context.onContext(repository.updateChannelMembersRole(channel.getId(), memberIds, Channel.Role.MEMBER)).andThen(ar -> {
 					channel.invalidateMembers();
-					repository.getChannelMembers(channel.getId(), memberIds).onSuccess(members -> {
+					context.onContext(repository.getChannelMembers(channel.getId(), memberIds)).onSuccess(members -> {
 						listeners.onChannelMembersUnbanned(channel, members);
 					});
 				}).mapEmpty();
@@ -2706,7 +2765,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case CHANNEL_MEMBERS_REMOVE -> {
 				List<Id> memberIds = notif.getBody();
 				log.trace("Channel {} members removed: {}", channel.getId(), memberIds);
-				yield repository.getChannelMembers(channel.getId(), memberIds).compose(known -> {
+				yield context.onContext(repository.getChannelMembers(channel.getId(), memberIds)).compose(known -> {
 					// The local member rows can be behind this notification: the member join it refers
 					// to may not be applied yet, or may never have arrived. Fall back to the ids the
 					// notification carries, so the removal is always applied and reported - dropping it
@@ -2715,7 +2774,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 					List<Channel.Member> members = resolveNotifiedMembers(known, memberIds);
 
 					if (memberIds.contains(getUserId())) {
-						return repository.removeContactLocally(channel.getId()).compose(removed -> {
+						return context.onContext(repository.removeContactLocally(channel.getId())).compose(removed -> {
 							contactCache.synchronous().invalidate(channel.getId());
 							// All user devices receive the 'CHANNEL_MEMBERS_REMOVE' notification.
 							// Since we are lacking a leader-election mechanism between devices, all devices attempt
@@ -2732,7 +2791,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 							}).otherwiseEmpty();
 						});
 					} else {
-						return repository.removeChannelMembers(channel.getId(), memberIds).andThen(ar -> {
+						return context.onContext(repository.removeChannelMembers(channel.getId(), memberIds)).andThen(ar -> {
 							channel.invalidateMembers();
 							listeners.onChannelMembersRemoved(channel, members);
 						}).mapEmpty();
@@ -2743,7 +2802,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case CHANNEL_MEMBER_JOIN -> {
 				ChannelMember member = notif.getBody();
 				log.trace("Channel {} member joined: {}", channel.getId(), member);
-				yield repository.putChannelMember(channel.getId(), member).andThen(ar -> {
+				yield context.onContext(repository.putChannelMember(channel.getId(), member)).andThen(ar -> {
 					channel.invalidateMembers();
 					listeners.onChannelMemberJoined(channel, member);
 				});
@@ -2752,18 +2811,17 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case CHANNEL_MEMBER_LEAVE -> {
 				Id memberId = notif.getBody();
 				log.trace("Channel {} member left: {}", channel.getId(), memberId);
-				yield repository.getChannelMember(channel.getId(), memberId).compose(member -> {
+				yield context.onContext(repository.getChannelMember(channel.getId(), memberId)).compose(member -> {
 							if (member == null)
-								return Future.succeededFuture(new ChannelMember(memberId, Channel.Role.MEMBER, 0));
+								return context.succeededFuture(new ChannelMember(memberId, Channel.Role.MEMBER, 0));
 							else
-								return repository.removeChannelMember(channel.getId(), memberId).map(member);
+								return context.onContext(repository.removeChannelMember(channel.getId(), memberId)).map(member);
 						}, error ->
-								Future.succeededFuture(new ChannelMember(memberId, Channel.Role.MEMBER, 0))
-				).map(member -> {
+								context.succeededFuture(new ChannelMember(memberId, Channel.Role.MEMBER, 0))
+				).onSuccess(member -> {
 					channel.invalidateMembers();
 					listeners.onChannelMemberLeft(channel, member);
-					return null;
-				});
+				}).mapEmpty();
 			}
 
 			default -> {
@@ -2933,12 +2991,12 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 	 */
 	private Future<Void> applySnapshot(int revision, List<Contact> snapshot) {
 		final int localRevision = contactsRevision;
-		return repository.getAllContacts().compose(device -> {
+		return context.onContext(repository.getAllContacts()).compose(device -> {
 			SnapshotChanges changes = snapshotChanges(device, snapshot);
-			Future<?> removal = changes.removed().isEmpty() ? Future.succeededFuture() :
+			Future<?> removal = changes.removed().isEmpty() ? context.succeededFuture() :
 					removeSyncedContacts(localRevision, changes.removed());
 
-			return removal.compose(v -> repository.putContacts(revision, snapshot)).onSuccess(v -> {
+			return removal.compose(v -> context.onContext(repository.putContacts(revision, snapshot))).onSuccess(v -> {
 				contactsRevision = revision;
 				contactCache.synchronous().invalidateAll();
 
@@ -2965,14 +3023,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		// An upload in flight at a disconnect can still complete after the reconnect (its response is
 		// kept for this device), and must not carry on beside the new connection's reconcile.
 		final int generation = contactSyncGeneration;
-		return repository.getAllContacts().compose(device -> {
+		return context.onContext(repository.getAllContacts()).compose(device -> {
 			Reconciliation plan = reconciliation(device, snapshot);
 			log.info("Reconciling contacts: {} from the service, {} to add to it, {} to update on it",
 					plan.fromService().size(), plan.uploadAdds().size(), plan.uploadUpdates().size());
 
-			Future<Void> stored = Future.succeededFuture();
+			Future<Void> stored = context.succeededFuture();
 			for (Contact contact : plan.fromService())
-				stored = stored.compose(v -> repository.putContactLocally(contact));
+				stored = stored.compose(v -> context.onContext(repository.putContactLocally(contact)));
 
 			return stored.compose(v -> {
 				// Mutations must be based on the service's revision from here on.
@@ -2982,14 +3040,14 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				if (!plan.updated().isEmpty())
 					listeners.onContactsUpdated(plan.updated());
 
-				Future<Void> uploads = Future.succeededFuture();
+				Future<Void> uploads = context.succeededFuture();
 				for (Contact contact : plan.uploadAdds())
 					uploads = uploads.compose(vv -> uploadContact((PhotonContact) contact, true, generation));
 				for (Contact contact : plan.uploadUpdates())
 					uploads = uploads.compose(vv -> uploadContact((PhotonContact) contact, false, generation));
 
 				return uploads;
-			}).compose(v -> repository.putContacts(contactsRevision, List.of()));
+			}).compose(v -> context.onContext(repository.putContacts(contactsRevision, List.of())));
 		}).recover(e -> {
 			// Another device of the user changed the contacts meanwhile - most likely it is
 			// reconciling too. Start over from a fresh snapshot, which has its uploads.
@@ -3025,7 +3083,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 		return sendRpcCall(homePeerId, RpcCall.contactMutate(mutation)).compose(revision -> {
 			contactsRevision = revision;
 			// The contact only: the stored revision is written when the whole reconcile is done.
-			return repository.putContactLocally(contact.edit().setRevision(revision).build());
+			return context.onContext(repository.putContactLocally(contact.edit().setRevision(revision).build()));
 		});
 	}
 
@@ -3115,13 +3173,13 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 
 	private Future<Boolean> removeSyncedContacts(int revision, List<Id> contactIds) {
 		// Read before deleting so even an uncached channel can supply its final notification.
-		return ContextualFuture.onCaller(repository.getContacts(contactIds).compose(contacts ->
-				repository.removeContacts(revision, contactIds).onSuccess(removed -> {
+		return context.onContext(repository.getContacts(contactIds)).compose(contacts ->
+				context.onContext(repository.removeContacts(revision, contactIds)).onSuccess(removed -> {
 					for (Contact contact : contacts) {
 						if (contact instanceof PhotonChannel channel)
 							retainRelicChannel(channel, null);
 					}
-				})));
+				}));
 	}
 
 	private Future<Void> applyContactMutation(ContactMutation mutation) {
@@ -3133,11 +3191,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 					contact = PhotonContact.fromOpaque(Objects.requireNonNull(mutation.getData()), selfContext);
 				} catch (IllegalArgumentException e) {
 					log.error("Failed to parse opaque contact from mutation", e);
-					yield Future.failedFuture(e);
+					yield context.failedFuture(e);
 				}
 
 				log.trace("Applying contact mutation(base rev {}): add {}", mutation.getRevision(), contact.getId());
-				yield repository.putContacts(revision, List.of(contact)).onSuccess(v -> {
+				yield context.onContext(repository.putContacts(revision, List.of(contact))).onSuccess(v -> {
 					advanceContactsRevision(revision);
 					contactCache.synchronous().invalidate(contact.getId());
 					if (contact instanceof PhotonChannel ch)
@@ -3153,11 +3211,11 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 					contact = PhotonContact.fromOpaque(Objects.requireNonNull(mutation.getData()), selfContext);
 				} catch (IllegalArgumentException e) {
 					log.error("Failed to parse opaque contact from mutation", e);
-					yield Future.failedFuture(e);
+					yield context.failedFuture(e);
 				}
 
 				log.trace("Applying contact mutation(base rev {}): update {}", mutation.getRevision(), contact.getId());
-				yield repository.putContacts(revision, List.of(contact)).onSuccess(v -> {
+				yield context.onContext(repository.putContacts(revision, List.of(contact))).onSuccess(v -> {
 					advanceContactsRevision(revision);
 					contactCache.synchronous().invalidate(contact.getId());
 					listeners.onContactsUpdated(List.of(contact));
@@ -3167,7 +3225,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 			case REMOVE -> {
 				List<Id> contactIds = Objects.requireNonNull(mutation.getData());
 				log.trace("Applying contact mutation(base rev {}): remove {}", mutation.getRevision(), contactIds);
-				yield (Future<Void>) removeSyncedContacts(revision, contactIds).<@Nullable Void>map(removed -> {
+				yield removeSyncedContacts(revision, contactIds).<@Nullable Void>map(removed -> {
 					advanceContactsRevision(revision);
 					contactCache.synchronous().invalidateAll(contactIds);
 					if (removed)
@@ -3176,7 +3234,7 @@ public class PhotonMessagingClient extends BosonVerticle implements MessagingCli
 				});
 			}
 
-			case CLEAR -> repository.clearContacts(revision).onSuccess(v -> {
+			case CLEAR -> context.onContext(repository.clearContacts(revision)).onSuccess(v -> {
 				log.trace("Applying contact mutation(base rev {}): clear", mutation.getRevision());
 				advanceContactsRevision(revision);
 				contactCache.synchronous().invalidateAll();

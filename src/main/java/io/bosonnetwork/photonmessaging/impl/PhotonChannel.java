@@ -40,6 +40,7 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.internal.ContextInternal;
 import org.jspecify.annotations.Nullable;
 
 import io.bosonnetwork.Id;
@@ -202,20 +203,21 @@ public class PhotonChannel extends PhotonContact implements Channel {
 	}
 
 	private Future<Void> tryLoadMembers(@Nullable MembersLoader loader) {
+		ContextInternal owner = loader != null && loader.context instanceof ContextInternal internal ? internal : null;
 		if (_members != null)
-			return Future.succeededFuture();
+			return owner != null ? owner.succeededFuture() : Future.succeededFuture();
 
 		if (loader == null)
 			return Future.failedFuture(new IllegalStateException("Members loader not set"));
 
-		Promise<Void> promise = Promise.promise();
+		Promise<Void> promise = owner != null ? owner.promise() : Promise.promise();
 		Future<Void> loading = promise.future();
 		int epoch;
 		synchronized (this) {
 			// Checked again under the lock: a load that completed since the check above has both
 			// installed the members and cleared the in-flight future.
 			if (_members != null)
-				return Future.succeededFuture();
+				return owner != null ? owner.succeededFuture() : Future.succeededFuture();
 
 			// Reuse an in-flight load if one is already running; cleared on completion so a later
 			// reload (e.g.; after invalidateMembers()) or a retry-after-failure can run again.

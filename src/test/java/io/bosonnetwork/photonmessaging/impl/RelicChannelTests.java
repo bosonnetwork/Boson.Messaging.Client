@@ -22,11 +22,6 @@
 
 package io.bosonnetwork.photonmessaging.impl;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -36,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -48,14 +44,6 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.mqtt.MqttServer;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-import io.vertx.junit5.VertxExtension;
 
 import io.bosonnetwork.CryptoContext;
 import io.bosonnetwork.Id;
@@ -65,9 +53,22 @@ import io.bosonnetwork.photonmessaging.ChannelListener;
 import io.bosonnetwork.photonmessaging.Configuration;
 import io.bosonnetwork.photonmessaging.Contact;
 import io.bosonnetwork.photonmessaging.Message;
-import io.bosonnetwork.photonmessaging.MessagingStore.StoredContact;
 import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
-import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import io.vertx.junit5.VertxExtension;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @ExtendWith(VertxExtension.class)
 class RelicChannelTests {
@@ -172,9 +173,9 @@ class RelicChannelTests {
 		return field;
 	}
 
-	private <T> T onClient(Supplier<Future<T>> operation) throws Exception {
+	private <T> T onClient(Callable<Future<T>> operation) throws Exception {
 		Context context = Objects.requireNonNull(client.vertxContext());
-		return await(ContextualFuture.callOnContext(context, operation));
+		return await(VertxContext.call(context, operation));
 	}
 
 	private Future<Void> begin(Supplier<Future<Void>> operation) throws Exception {
